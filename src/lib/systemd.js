@@ -110,7 +110,7 @@ export class SystemdSshController {
                     cancellable,
                 );
                 const [unitPath] = reply.deepUnpack();
-                const props = await this._getAllProps(unitPath, SYSTEMD_UNIT_IFACE, cancellable);
+                const props = await this._getAllProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, cancellable);
                 if (props.LoadState === 'loaded' && typeof props.Id === 'string') {
                     if (!this._units.has(props.Id)) {
                         this._units.set(props.Id, unitPath);
@@ -137,7 +137,7 @@ export class SystemdSshController {
                 cancellable,
             );
             const [avahiPath] = reply.deepUnpack();
-            const props = await this._getAllProps(avahiPath, SYSTEMD_UNIT_IFACE, cancellable);
+            const props = await this._getAllProps(SYSTEMD_BUS, avahiPath, SYSTEMD_UNIT_IFACE, cancellable);
             if (props.LoadState === 'loaded') {
                 this._avahiPath = avahiPath;
                 this._watchUnitProperties(avahiPath);
@@ -161,7 +161,7 @@ export class SystemdSshController {
             SYSTEMD_UNIT_IFACE,
             Gio.DBusSignalFlags.NONE,
             (_conn, _sender, _path, _iface, _signal, params) => {
-                const [, changed] = params.deepUnpack();
+                const [, changed] = params.recursiveUnpack();
                 if ('ActiveState' in changed || 'SubState' in changed || 'LoadState' in changed)
                     this._scheduleChange();
             },
@@ -186,10 +186,10 @@ export class SystemdSshController {
         this._signalIds = [];
     }
 
-    async _getAllProps(objectPath, ifaceName, cancellable = null) {
+    async _getAllProps(busName, objectPath, ifaceName, cancellable = null) {
         const reply = await dbusCall(
             this._bus,
-            SYSTEMD_BUS,
+            busName,
             objectPath,
             DBUS_PROPS_IFACE,
             'GetAll',
@@ -199,14 +199,14 @@ export class SystemdSshController {
             QUERY_TIMEOUT_MS,
             cancellable,
         );
-        const [dict] = reply.deepUnpack();
+        const [dict] = reply.recursiveUnpack();
         return dict;
     }
 
-    async _getProp(objectPath, ifaceName, propName, cancellable = null) {
+    async _getProp(busName, objectPath, ifaceName, propName, cancellable = null) {
         const reply = await dbusCall(
             this._bus,
-            SYSTEMD_BUS,
+            busName,
             objectPath,
             DBUS_PROPS_IFACE,
             'Get',
@@ -216,7 +216,7 @@ export class SystemdSshController {
             QUERY_TIMEOUT_MS,
             cancellable,
         );
-        const [variant] = reply.deepUnpack();
+        const [variant] = reply.recursiveUnpack();
         return variant;
     }
 
@@ -238,12 +238,12 @@ export class SystemdSshController {
                 serviceUnit = id;
 
             try {
-                const props = await this._getAllProps(unitPath, SYSTEMD_UNIT_IFACE, cancellable);
+                const props = await this._getAllProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, cancellable);
                 if (isUnitActiveState(props.ActiveState)) {
                     if (isSocket) {
                         activeSockets.push(id);
                         try {
-                            const listen = await this._getProp(unitPath, SYSTEMD_SOCKET_IFACE, 'Listen', cancellable);
+                            const listen = await this._getProp(SYSTEMD_BUS, unitPath, SYSTEMD_SOCKET_IFACE, 'Listen', cancellable);
                             const parsed = parseSocketListenPorts(listen);
                             if (parsed.length > 0)
                                 socketPorts = parsed;
@@ -263,7 +263,7 @@ export class SystemdSshController {
         let mdnsActive = false;
         if (this._avahiPath) {
             try {
-                const avahiProps = await this._getAllProps(this._avahiPath, SYSTEMD_UNIT_IFACE, cancellable);
+                const avahiProps = await this._getAllProps(SYSTEMD_BUS, this._avahiPath, SYSTEMD_UNIT_IFACE, cancellable);
                 mdnsActive = avahiProps.ActiveState === 'active';
             } catch {
                 mdnsActive = false;
@@ -375,7 +375,7 @@ export class SystemdSshController {
                 pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, JOB_POLL_INTERVAL_MS, () => {
                     if (finished || !unitPath)
                         return GLib.SOURCE_REMOVE;
-                    this._getAllProps(unitPath, SYSTEMD_UNIT_IFACE, cancellable).then(props => {
+                    this._getAllProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, cancellable).then(props => {
                         if (finished)
                             return;
                         const active = isUnitActiveState(props.ActiveState);
@@ -432,7 +432,7 @@ export class SystemdSshController {
         const [sessions] = reply.deepUnpack();
         for (const [sessionId, , , , sessionPath] of sessions) {
             try {
-                const props = await this._getAllProps(sessionPath, LOGIN1_SESSION_IFACE, cancellable);
+                const props = await this._getAllProps(LOGIN1_BUS, sessionPath, LOGIN1_SESSION_IFACE, cancellable);
                 const service = typeof props.Service === 'string' ? props.Service : '';
                 const state = typeof props.State === 'string' ? props.State : '';
                 if (props.Remote === true && service.startsWith('ssh') && state !== 'closing') {
