@@ -2,6 +2,10 @@
 
 A lightweight GNOME Shell extension for toggling the local OpenSSH server directly from Quick Settings — with one-click copyable `ssh` commands per network interface, SHA-256 host key fingerprint, and live active session monitoring.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="SSH Quick Toggle menu in GNOME Quick Settings" width="360">
+</p>
+
 ## Features
 
 - **One-click SSH toggle in Quick Settings.** Start and stop your local OpenSSH server via `systemd` over System D-Bus with native GNOME Polkit authentication — no custom `pkexec` scripts or root helper wrappers.
