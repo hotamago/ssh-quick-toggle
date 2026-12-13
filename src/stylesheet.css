@@ -1,0 +1,14 @@
+.ssh-quick-toggle-caption {
+  font-size: 0.85em;
+  opacity: 0.68;
+}
+
+.ssh-quick-toggle-cmd {
+  font-family: monospace;
+  font-weight: bold;
+}
+
+.ssh-quick-toggle-fingerprint {
+  font-family: monospace;
+  font-size: 0.9em;
+}

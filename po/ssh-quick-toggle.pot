@@ -1,0 +1,222 @@
+# Translation template for SSH Quick Toggle.
+# Copyright (C) 2026 hotamago
+# This file is distributed under the same license as SSH Quick Toggle (GPL-2.0-or-later).
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: ssh-quick-toggle 1.0.0\n"
+"Report-Msgid-Bugs-To: https://github.com/hotamago/ssh-quick-toggle/issues\n"
+"POT-Creation-Date: 2026-12-13 12:00+0700\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#: src/extension.js
+msgid "SSH"
+msgstr ""
+
+#: src/extension.js
+msgid "Off"
+msgstr ""
+
+#: src/extension.js
+msgid "SSH Server"
+msgstr ""
+
+#: src/extension.js
+msgid "Allow remote connections via SSH"
+msgstr ""
+
+#: src/extension.js
+msgid "mDNS (local network)"
+msgstr ""
+
+#: src/extension.js
+msgid "Starting…"
+msgstr ""
+
+#: src/extension.js
+msgid "Stopping…"
+msgstr ""
+
+#: src/extension.js
+msgid "SSH Quick Toggle"
+msgstr ""
+
+#: src/extension.js
+msgid "Failed to change SSH server state."
+msgstr ""
+
+#: src/extension.js
+msgid "SSH server enabled"
+msgstr ""
+
+#: src/extension.js
+#, javascript-format
+msgid ""
+"%s\n"
+"Password: login password of %s"
+msgstr ""
+
+#: src/extension.js
+msgid "No network IP address detected yet."
+msgstr ""
+
+#: src/extension.js
+msgid "Not installed"
+msgstr ""
+
+#: src/extension.js
+#, javascript-format
+msgid "%d active session"
+msgid_plural "%d active sessions"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/extension.js
+msgid "No network IP"
+msgstr ""
+
+#: src/extension.js
+msgid "OpenSSH server is not installed."
+msgstr ""
+
+#: src/extension.js
+msgid "Install openssh-server (Ubuntu/Debian/Fedora) or openssh (Arch)."
+msgstr ""
+
+#: src/extension.js
+msgid "SSH server is currently off."
+msgstr ""
+
+#: src/extension.js
+msgid "Turn on to accept incoming SSH connections."
+msgstr ""
+
+#: src/extension.js
+msgid "No network IP address — check your connection."
+msgstr ""
+
+#: src/extension.js
+msgid "Copied"
+msgstr ""
+
+#: src/extension.js
+#, javascript-format
+msgid "Account: %s · Port %d"
+msgstr ""
+
+#: src/extension.js
+#, javascript-format
+msgid "Account: %s"
+msgstr ""
+
+#: src/extension.js
+msgid "Host key (compare on client prompt)"
+msgstr ""
+
+#: src/extension.js
+#, javascript-format
+msgid "Connected: %s"
+msgstr ""
+
+#: src/extension.js
+msgid "No active sessions"
+msgstr ""
+
+#: src/extension.js
+msgid "Settings…"
+msgstr ""
+
+#: src/prefs.js
+msgid "General"
+msgstr ""
+
+#: src/prefs.js
+msgid "Behavior"
+msgstr ""
+
+#: src/prefs.js
+msgid "Disconnect active sessions on stop"
+msgstr ""
+
+#: src/prefs.js
+msgid "Terminate open remote SSH sessions via logind when stopping the server"
+msgstr ""
+
+#: src/prefs.js
+msgid "Show top-bar indicator"
+msgstr ""
+
+#: src/prefs.js
+msgid "Display an icon in the system panel while SSH is running"
+msgstr ""
+
+#: src/prefs.js
+msgid "Show desktop notifications"
+msgstr ""
+
+#: src/prefs.js
+msgid "Notify when enabling SSH or copying connection commands"
+msgstr ""
+
+#: src/prefs.js
+msgid "Refresh interval (seconds)"
+msgstr ""
+
+#: src/prefs.js
+msgid "How often to check network addresses and active sessions while SSH is on"
+msgstr ""
+
+#: src/prefs.js
+msgid "Connection Details"
+msgstr ""
+
+#: src/prefs.js
+msgid "Show host key fingerprint"
+msgstr ""
+
+#: src/prefs.js
+msgid "Display the SHA-256 server fingerprint in the Quick Settings menu"
+msgstr ""
+
+#: src/prefs.js
+msgid "Show mDNS command"
+msgstr ""
+
+#: src/prefs.js
+msgid "Include hostname.local when Avahi mDNS is active"
+msgstr ""
+
+#: src/prefs.js
+msgid "Show IPv6 addresses"
+msgstr ""
+
+#: src/prefs.js
+msgid "Include global IPv6 addresses alongside IPv4 commands"
+msgstr ""
+
+#: src/prefs.js
+msgid "Overrides"
+msgstr ""
+
+#: src/prefs.js
+msgid "Leave Port at 0 and Username blank to auto-detect values from the system."
+msgstr ""
+
+#: src/prefs.js
+msgid "Port override"
+msgstr ""
+
+#: src/prefs.js
+msgid "Custom TCP port shown in generated ssh commands (0 = auto-detect)"
+msgstr ""
+
+#: src/prefs.js
+msgid "Username override"
+msgstr ""

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="ssh-quick-toggle">
+  <schema id="org.gnome.shell.extensions.ssh-quick-toggle" path="/org/gnome/shell/extensions/ssh-quick-toggle/">
+    <key name="disconnect-sessions-on-stop" type="b">
+      <default>true</default>
+      <summary>Disconnect active SSH sessions on stop</summary>
+      <description>Terminate established remote SSH sessions via logind when stopping the SSH server.</description>
+    </key>
+    <key name="show-fingerprint" type="b">
+      <default>true</default>
+      <summary>Show host key fingerprint</summary>
+      <description>Display the SHA-256 SSH host key fingerprint in the Quick Settings menu.</description>
+    </key>
+    <key name="show-mdns" type="b">
+      <default>true</default>
+      <summary>Show mDNS connection command</summary>
+      <description>Include a copyable hostname.local SSH command when Avahi mDNS is active.</description>
+    </key>
+    <key name="show-ipv6" type="b">
+      <default>false</default>
+      <summary>Show global IPv6 addresses</summary>
+      <description>Include non-deprecated global IPv6 addresses alongside IPv4 addresses.</description>
+    </key>
+    <key name="show-notifications" type="b">
+      <default>true</default>
+      <summary>Show desktop notifications</summary>
+      <description>Show notifications when starting SSH, copying connection commands, or encountering errors.</description>
+    </key>
+    <key name="show-panel-indicator" type="b">
+      <default>true</default>
+      <summary>Show top-bar status indicator</summary>
+      <description>Display an icon in the top panel system area while the SSH server is running.</description>
+    </key>
+    <key name="poll-interval" type="i">
+      <range min="2" max="60"/>
+      <default>5</default>
+      <summary>Status refresh interval (seconds)</summary>
+      <description>How often to refresh addresses and active SSH sessions while the server is running.</description>
+    </key>
+    <key name="port-override" type="i">
+      <range min="0" max="65535"/>
+      <default>0</default>
+      <summary>Override SSH port</summary>
+      <description>Force a specific TCP port in generated ssh commands (0 auto-detects from systemd/sshd_config).</description>
+    </key>
+    <key name="username-override" type="s">
+      <default>""</default>
+      <summary>Override SSH username</summary>
+      <description>Force a specific username in generated ssh commands (empty uses the current login username).</description>
+    </key>
+  </schema>
+</schemalist>

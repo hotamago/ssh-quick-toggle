@@ -1,0 +1,514 @@
+const VIRTUAL_IFACE_PREFIXES = [
+    'docker',
+    'podman',
+    'veth',
+    'virbr',
+    'br-',
+    'cni',
+    'lxc',
+    'lxdbr',
+    'incusbr',
+    'flannel',
+    'cali',
+    'kube',
+    'waydroid',
+    'dummy',
+    'sit',
+    'gre',
+];
+
+const KIND_ORDER = new Map([
+    ['LAN', 0],
+    ['Wi-Fi', 1],
+    ['USB', 2],
+    ['Tailscale', 3],
+    ['ZeroTier', 4],
+    ['VPN', 5],
+]);
+
+const VPN_PREFIXES = ['wg', 'tun', 'tap', 'nordlynx', 'mullvad', 'proton'];
+
+const KEY_TYPE_LABELS = new Map([
+    ['ssh-ed25519', 'ED25519'],
+    ['ssh-ed25519-cert-v01@openssh.com', 'ED25519-CERT'],
+    ['ecdsa-sha2-nistp256', 'ECDSA'],
+    ['ecdsa-sha2-nistp384', 'ECDSA'],
+    ['ecdsa-sha2-nistp521', 'ECDSA'],
+    ['ecdsa-sha2-nistp256-cert-v01@openssh.com', 'ECDSA-CERT'],
+    ['ecdsa-sha2-nistp384-cert-v01@openssh.com', 'ECDSA-CERT'],
+    ['ecdsa-sha2-nistp521-cert-v01@openssh.com', 'ECDSA-CERT'],
+    ['ssh-rsa', 'RSA'],
+    ['rsa-sha2-256', 'RSA'],
+    ['rsa-sha2-512', 'RSA'],
+    ['ssh-rsa-cert-v01@openssh.com', 'RSA-CERT'],
+    ['sk-ssh-ed25519@openssh.com', 'ED25519-SK'],
+    ['sk-ecdsa-sha2-nistp256@openssh.com', 'ECDSA-SK'],
+    ['ssh-dss', 'DSA'],
+]);
+
+/**
+ * Returns true for loopback and virtual container/tunnel bridge interfaces
+ * that are not useful targets for inbound SSH connections.
+ */
+export function isVirtualInterface(ifname) {
+    if (!ifname || ifname === 'lo')
+        return true;
+    return VIRTUAL_IFACE_PREFIXES.some(prefix => ifname.startsWith(prefix));
+}
+
+/**
+ * Classifies a network interface name into a human-friendly category.
+ * USB (enx/usb/rndis) is checked before generic predictable Ethernet (en*).
+ */
+export function classifyInterface(ifname) {
+    if (ifname.startsWith('tailscale'))
+        return 'Tailscale';
+    if (ifname.startsWith('zt'))
+        return 'ZeroTier';
+    if (VPN_PREFIXES.some(prefix => ifname.startsWith(prefix)))
+        return 'VPN';
+    if (ifname.startsWith('enx') || ifname.startsWith('usb') || ifname.startsWith('rndis'))
+        return 'USB';
+    if (ifname.startsWith('en') || ifname.startsWith('eth'))
+        return 'LAN';
+    if (ifname.startsWith('wl') || ifname.startsWith('wlan'))
+        return 'Wi-Fi';
+    return ifname;
+}
+
+/**
+ * Parses JSON output from `ip -j addr show up` and returns sorted global addresses.
+ */
+export function parseIpAddresses(jsonText, {includeIpv6 = false} = {}) {
+    if (!jsonText || !jsonText.trim())
+        return [];
+
+    let links;
+    try {
+        links = JSON.parse(jsonText);
+    } catch {
+        return [];
+    }
+    if (!Array.isArray(links))
+        return [];
+
+    const seen = new Set();
+    const out = [];
+
+    for (const link of links) {
+        const name = typeof link?.ifname === 'string' ? link.ifname : '';
+        if (isVirtualInterface(name))
+            continue;
+        if (!Array.isArray(link.addr_info))
+            continue;
+
+        const kind = classifyInterface(name);
+        for (const addr of link.addr_info) {
+            const family = addr?.family;
+            if (family !== 'inet' && (!includeIpv6 || family !== 'inet6'))
+                continue;
+            if (addr?.scope !== 'global' || typeof addr?.local !== 'string' || !addr.local)
+                continue;
+            if (addr.deprecated || addr.tentative)
+                continue;
+
+            const ip = addr.local;
+            if (family === 'inet6' && ip.toLowerCase().startsWith('fe80:'))
+                continue;
+
+            const dedupKey = `${name}\0${ip}`;
+            if (seen.has(dedupKey))
+                continue;
+            seen.add(dedupKey);
+
+            out.push({iface: name, kind, ip, family});
+        }
+    }
+
+    out.sort((a, b) => {
+        const ka = KIND_ORDER.get(a.kind) ?? 9;
+        const kb = KIND_ORDER.get(b.kind) ?? 9;
+        if (ka !== kb)
+            return ka - kb;
+        if (a.family !== b.family)
+            return a.family === 'inet' ? -1 : 1;
+        if (a.iface !== b.iface)
+            return a.iface < b.iface ? -1 : 1;
+        return a.ip < b.ip ? -1 : a.ip > b.ip ? 1 : 0;
+    });
+
+    return out;
+}
+
+/**
+ * Converts a POSIX filename glob (supporting *, ?, and [...]) into a RegExp.
+ */
+export function globToRegExp(glob) {
+    let re = '^';
+    for (let i = 0; i < glob.length; i++) {
+        const ch = glob[i];
+        if (ch === '*') {
+            re += '.*';
+        } else if (ch === '?') {
+            re += '.';
+        } else if (ch === '[') {
+            const end = glob.indexOf(']', i + 1);
+            if (end > i + 1) {
+                let cls = glob.slice(i + 1, end);
+                if (cls.startsWith('!'))
+                    cls = `^${cls.slice(1)}`;
+                re += `[${cls}]`;
+                i = end;
+            } else {
+                re += '\\[';
+            }
+        } else {
+            re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        }
+    }
+    re += '$';
+    return new RegExp(re);
+}
+
+function normalizePosixPath(p) {
+    const parts = [];
+    for (const seg of p.split('/')) {
+        if (!seg || seg === '.')
+            continue;
+        if (seg === '..')
+            parts.pop();
+        else
+            parts.push(seg);
+    }
+    return `/${parts.join('/')}`;
+}
+
+function stripConfigComment(line) {
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (quote) {
+            if (ch === quote)
+                quote = null;
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+        } else if (ch === '#') {
+            return line.slice(0, i);
+        }
+    }
+    return line;
+}
+
+function tokenizeConfigLine(rawLine) {
+    const clean = stripConfigComment(rawLine).trim();
+    if (!clean)
+        return [];
+
+    const tokens = [];
+    let current = '';
+    let quote = null;
+
+    for (let i = 0; i < clean.length; i++) {
+        const ch = clean[i];
+        if (quote) {
+            if (ch === quote)
+                quote = null;
+            else
+                current += ch;
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+        } else if (/\s/.test(ch)) {
+            if (current) {
+                tokens.push(current);
+                current = '';
+            }
+        } else if (tokens.length === 0 && ch === '=') {
+            if (current) {
+                tokens.push(current);
+                current = '';
+            }
+        } else {
+            current += ch;
+        }
+    }
+    if (current)
+        tokens.push(current);
+    return tokens;
+}
+
+/**
+ * Recursively resolves listening TCP ports from OpenSSH server config files.
+ * Follows `Include` directives (relative paths resolved under /etc/ssh) and
+ * ignores conditional `Match` sections. Falls back to [22] when none found.
+ */
+export async function resolveSshdPorts(readFileFn, listDirFn, mainPath = '/etc/ssh/sshd_config') {
+    const ports = [];
+    const seenPorts = new Set();
+    const visited = new Set();
+    const maxDepth = 8;
+
+    async function expandIncludePattern(pattern) {
+        const abs = pattern.startsWith('/') ? pattern : `/etc/ssh/${pattern}`;
+        const slashIdx = abs.lastIndexOf('/');
+        const dir = slashIdx > 0 ? abs.slice(0, slashIdx) : '/';
+        const base = slashIdx >= 0 ? abs.slice(slashIdx + 1) : abs;
+
+        if (!/[*?[]/.test(base))
+            return [normalizePosixPath(abs)];
+
+        let entries = [];
+        try {
+            entries = await listDirFn(dir);
+        } catch {
+            return [];
+        }
+        if (!Array.isArray(entries))
+            return [];
+
+        const rx = globToRegExp(base);
+        return entries
+            .filter(name => !name.startsWith('.') || base.startsWith('.'))
+            .filter(name => rx.test(name))
+            .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+            .map(name => normalizePosixPath(`${dir}/${name}`));
+    }
+
+    async function parseFile(filePath, depth) {
+        if (depth > maxDepth)
+            return;
+        const norm = normalizePosixPath(filePath);
+        if (visited.has(norm))
+            return;
+        visited.add(norm);
+
+        let content;
+        try {
+            content = await readFileFn(norm);
+        } catch {
+            return;
+        }
+        if (typeof content !== 'string' || !content)
+            return;
+
+        for (const rawLine of content.split(/\r?\n/)) {
+            const tokens = tokenizeConfigLine(rawLine);
+            if (tokens.length === 0)
+                continue;
+
+            const keyword = tokens[0].toLowerCase();
+            if (keyword === 'match')
+                break;
+
+            if (keyword === 'port' && tokens[1]) {
+                const parsed = Number.parseInt(tokens[1], 10);
+                if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 && !seenPorts.has(parsed)) {
+                    seenPorts.add(parsed);
+                    ports.push(parsed);
+                }
+            } else if (keyword === 'include') {
+                for (const pat of tokens.slice(1)) {
+                    const targets = await expandIncludePattern(pat);
+                    for (const target of targets)
+                        await parseFile(target, depth + 1);
+                }
+            }
+        }
+    }
+
+    await parseFile(mainPath, 0);
+    return ports.length > 0 ? ports : [22];
+}
+
+/**
+ * Extracts valid listening TCP ports from systemd Socket `Listen` tuples `a(ss)`.
+ */
+export function parseSocketListenPorts(listenEntries) {
+    if (!Array.isArray(listenEntries))
+        return [];
+
+    const seen = new Set();
+    const ports = [];
+
+    for (const entry of listenEntries) {
+        if (!Array.isArray(entry) || entry.length < 2)
+            continue;
+        const [kind, address] = entry;
+        if (kind !== 'Stream' || typeof address !== 'string')
+            continue;
+
+        let portNum = NaN;
+        if (/^\d+$/.test(address.trim())) {
+            portNum = Number.parseInt(address.trim(), 10);
+        } else {
+            const match = address.trim().match(/:(\d+)$/);
+            if (match)
+                portNum = Number.parseInt(match[1], 10);
+        }
+
+        if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 && !seen.has(portNum)) {
+            seen.add(portNum);
+            ports.push(portNum);
+        }
+    }
+
+    return ports;
+}
+
+function extractPeerIp(endpoint) {
+    const idx = endpoint.lastIndexOf(':');
+    const rawHost = idx > 0 ? endpoint.slice(0, idx) : endpoint;
+    let host = rawHost.replace(/^\[|\]$/g, '');
+    if (host.toLowerCase().startsWith('::ffff:'))
+        host = host.slice(7);
+    const zoneIdx = host.indexOf('%');
+    if (zoneIdx >= 0)
+        host = host.slice(0, zoneIdx);
+    return host;
+}
+
+/**
+ * Parses `ss -Htn state established` (or `ss -Htn`) stdout and returns peer IPs
+ * connected to any of the specified SSH server ports.
+ */
+export function parseSsPeers(ssStdout, ports) {
+    if (!ssStdout || !ssStdout.trim())
+        return [];
+
+    const portSet = new Set(
+        (Array.isArray(ports) && ports.length > 0 ? ports : [22])
+            .map(Number)
+            .filter(p => Number.isInteger(p) && p >= 1 && p <= 65535),
+    );
+    if (portSet.size === 0)
+        portSet.add(22);
+
+    const peers = [];
+    for (const rawLine of ssStdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line)
+            continue;
+        const cols = line.split(/\s+/);
+        if (cols.length < 4)
+            continue;
+        // 5-column `ss -Htn` includes State in col 0; 4-column `ss -Htn state established` starts with Recv-Q digits.
+        if (cols.length >= 5 && !/^\d+$/.test(cols[0]) && cols[0] !== 'ESTAB')
+            continue;
+
+        const local = cols[cols.length - 2];
+        const peer = cols[cols.length - 1];
+        const portMatch = local.match(/:(\d+)$/);
+        if (!portMatch)
+            continue;
+
+        const localPort = Number.parseInt(portMatch[1], 10);
+        if (!portSet.has(localPort))
+            continue;
+
+        const ip = extractPeerIp(peer);
+        if (ip)
+            peers.push(ip);
+    }
+
+    return peers;
+}
+
+/**
+ * Converts a lowercase/uppercase hex digest string into a Uint8Array.
+ */
+export function hexToBytes(hex) {
+    const clean = hex.trim();
+    const out = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < clean.length; i += 2)
+        out[i / 2] = Number.parseInt(clean.slice(i, i + 2), 16);
+    return out;
+}
+
+/**
+ * Formats an OpenSSH `.pub` file into `SHA256:<base64> (<ALGO>)`,
+ * matching `ssh-keygen -lf` without spawning any external process.
+ */
+export function formatHostKeyFingerprint(pubContent, {base64Decode, sha256Hex, base64Encode}) {
+    if (!pubContent || typeof pubContent !== 'string')
+        return '';
+
+    for (const rawLine of pubContent.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#'))
+            continue;
+
+        const parts = line.split(/\s+/);
+        if (parts.length < 2)
+            continue;
+
+        const [keyType, keyBase64] = parts;
+        const rawBytes = base64Decode(keyBase64);
+        if (!rawBytes || rawBytes.length === 0)
+            continue;
+
+        const hexDigest = sha256Hex(rawBytes);
+        const digestBytes = hexToBytes(hexDigest);
+        const b64Digest = base64Encode(digestBytes).replace(/=+$/, '');
+        const algoLabel = KEY_TYPE_LABELS.get(keyType) ?? keyType.toUpperCase();
+        return `SHA256:${b64Digest} (${algoLabel})`;
+    }
+
+    return '';
+}
+
+/**
+ * Builds copyable `ssh` commands for detected network addresses and optional mDNS.
+ */
+export function buildConnectionCommands({
+    user,
+    host,
+    port = 22,
+    addresses = [],
+    mdnsActive = false,
+    showMdns = true,
+    mdnsLabel = 'mDNS (local network)',
+}) {
+    const popt = port && port !== 22 ? `-p ${port} ` : '';
+    const cmds = addresses.map(addr => ({
+        label: `${addr.kind} · ${addr.iface}`,
+        cmd: `ssh ${popt}${user}@${addr.ip}`,
+    }));
+
+    if (showMdns && mdnsActive && host) {
+        const fqdn = host.endsWith('.local') ? host : `${host}.local`;
+        cmds.push({
+            label: mdnsLabel,
+            cmd: `ssh ${popt}${user}@${fqdn}`,
+        });
+    }
+
+    return cmds;
+}
+
+/**
+ * Groups duplicate peer IPs while preserving order of first occurrence.
+ */
+export function summarizePeers(peers) {
+    const counts = new Map();
+    for (const ip of peers)
+        counts.set(ip, (counts.get(ip) ?? 0) + 1);
+
+    const displayList = [];
+    for (const [ip, count] of counts.entries())
+        displayList.push(count > 1 ? `${ip} (×${count})` : ip);
+
+    return {
+        total: peers.length,
+        uniquePeers: counts.size,
+        displayList,
+    };
+}
+
+/**
+ * Returns true if an error represents a user dismissing or cancelling a Polkit/D-Bus prompt.
+ */
+export function isAuthCancelledError(err) {
+    if (!err)
+        return false;
+    const msg = `${err.name ?? ''} ${err.message ?? err}`;
+    return /cancel|dismiss|InteractionWasCancelled|Authorization could not be obtained|interactive authentication/i.test(msg);
+}

@@ -1,0 +1,10 @@
+{
+  "uuid": "ssh-quick-toggle@hotamago.github.io",
+  "name": "SSH Quick Toggle",
+  "description": "Toggle the local OpenSSH server from GNOME Quick Settings, showing copyable SSH commands per interface, host key fingerprint, and active sessions.",
+  "shell-version": ["46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/hotamago/ssh-quick-toggle",
+  "settings-schema": "org.gnome.shell.extensions.ssh-quick-toggle",
+  "gettext-domain": "ssh-quick-toggle",
+  "version-name": "1.0.0"
+}

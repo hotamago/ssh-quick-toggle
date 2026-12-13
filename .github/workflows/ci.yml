@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglib2.0-bin gettext zip python3
+
+      - name: Syntax & schema checks
+        run: make check
+
+      - name: Unit tests
+        run: node --test tests/*.test.js
+
+      - name: Verify locale compilation
+        run: |
+          tmp=$(mktemp -d)
+          node scripts/compile-mo.mjs po "$tmp"
+          python3 -c '
+          import gettext
+          tr = gettext.translation("ssh-quick-toggle", "'"$tmp"'", languages=["vi"])
+          assert tr.gettext("SSH Server") == "Máy chủ SSH", tr.gettext("SSH Server")
+          assert tr.ngettext("%d active session", "%d active sessions", 1) == "%d phiên đang kết nối"
+          print("vi.mo verified OK")
+          '
+          rm -rf "$tmp"
+
+      - name: Package extension bundle
+        run: |
+          ./scripts/pack.sh
+          python3 -m zipfile -l dist/ssh-quick-toggle@hotamago.github.io.shell-extension.zip
+          python3 -c '
+          import zipfile
+          with zipfile.ZipFile("dist/ssh-quick-toggle@hotamago.github.io.shell-extension.zip") as z:
+              names = set(z.namelist())
+          required = {
+              "metadata.json",
+              "extension.js",
+              "prefs.js",
+              "stylesheet.css",
+              "icons/ssh-quick-toggle-symbolic.svg",
+              "lib/parsers.js",
+              "lib/system.js",
+              "lib/systemd.js",
+              "schemas/org.gnome.shell.extensions.ssh-quick-toggle.gschema.xml",
+              "schemas/gschemas.compiled",
+              "locale/vi/LC_MESSAGES/ssh-quick-toggle.mo",
+          }
+          missing = required - names
+          assert not missing, f"Missing from zip: {missing}"
+          print("Zip bundle verified OK")
+          '
