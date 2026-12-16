@@ -64,6 +64,7 @@ export class SystemdSshController {
         this._debounceTimer = 0;
 
         this._units = new Map(); // canonical unit Id -> objectPath
+        this._lastStates = new Map(); // objectPath -> last state seen in a signal
         this._avahiPath = null;
         this._discovered = false;
     }
@@ -161,9 +162,20 @@ export class SystemdSshController {
             SYSTEMD_UNIT_IFACE,
             Gio.DBusSignalFlags.NONE,
             (_conn, _sender, _path, _iface, _signal, params) => {
-                const [, changed] = params.recursiveUnpack();
-                if ('ActiveState' in changed || 'SubState' in changed || 'LoadState' in changed)
-                    this._scheduleChange();
+                const changed = params.get_child_value(1);
+                const read = name => changed.lookup_value(name, null)?.unpack();
+                const last = this._lastStates.get(unitPath) ?? {};
+                const state = {
+                    active: read('ActiveState') ?? last.active,
+                    sub: read('SubState') ?? last.sub,
+                    load: read('LoadState') ?? last.load,
+                };
+                // Reading a stopped, disabled unit (ssh.socket) makes systemd load and drop it, and each time it
+                // announces the units related to it again with the same values. Refreshing on those would loop.
+                if (state.active === last.active && state.sub === last.sub && state.load === last.load)
+                    return;
+                this._lastStates.set(unitPath, state);
+                this._scheduleChange();
             },
         );
         this._signalIds.push(id);
@@ -184,6 +196,7 @@ export class SystemdSshController {
         for (const id of this._signalIds)
             this._bus.signal_unsubscribe(id);
         this._signalIds = [];
+        this._lastStates.clear();
     }
 
     async _getAllProps(busName, objectPath, ifaceName, cancellable = null) {
