@@ -456,7 +456,75 @@ export function formatHostKeyFingerprint(pubContent, {base64Decode, sha256Hex, b
 }
 
 /**
- * Builds copyable `ssh` commands for detected network addresses and optional mDNS.
+ * Parses JSON output from `ip -j route show default` into the interface names that carry
+ * a default route, lowest metric first. Routes without a device (blackhole, unreachable,
+ * prohibit) are skipped.
+ */
+export function parseDefaultRouteIfaces(jsonText) {
+    if (!jsonText || !jsonText.trim())
+        return [];
+
+    let routes;
+    try {
+        routes = JSON.parse(jsonText);
+    } catch {
+        return [];
+    }
+    if (!Array.isArray(routes))
+        return [];
+
+    const candidates = [];
+    routes.forEach((route, index) => {
+        const dev = typeof route?.dev === 'string' ? route.dev : '';
+        if (!dev)
+            return;
+        if (route.type && route.type !== 'unicast')
+            return;
+        const metric = Number.isFinite(route.metric) ? route.metric : 0;
+        candidates.push({dev, metric, index});
+    });
+    candidates.sort((a, b) => a.metric - b.metric || a.index - b.index);
+
+    const out = [];
+    for (const {dev} of candidates) {
+        if (!out.includes(dev))
+            out.push(dev);
+    }
+    return out;
+}
+
+/**
+ * Moves addresses of interfaces that carry a default route to the front (in route-metric
+ * order) and flags them with `defaultRoute: true`. Everything else keeps its order.
+ */
+export function prioritizeAddresses(addresses, defaultIfaces = []) {
+    const rankOf = addr => {
+        const i = defaultIfaces.indexOf(addr.iface);
+        return i === -1 ? defaultIfaces.length : i;
+    };
+    return addresses
+        .map((addr, index) => ({addr, index, rank: rankOf(addr)}))
+        .sort((a, b) => a.rank - b.rank || a.index - b.index)
+        .map(({addr, rank}) => ({...addr, defaultRoute: rank < defaultIfaces.length}));
+}
+
+// Which commands go first in the menu: the address a client on the same network most
+// likely reaches (the default-route interface), then the one that works from anywhere
+// (Tailscale), then the name that survives DHCP changes (mDNS). The rest keep the
+// interface order from parseIpAddresses.
+function commandRank(addr) {
+    const ipv4 = addr.family !== 'inet6';
+    if (addr.defaultRoute && ipv4)
+        return 0;
+    if (addr.kind === 'Tailscale' && ipv4)
+        return 1;
+    return 3;
+}
+const MDNS_RANK = 2;
+
+/**
+ * Builds copyable `ssh` commands for detected network addresses and optional mDNS,
+ * most useful first (see commandRank).
  */
 export function buildConnectionCommands({
     user,
@@ -468,38 +536,69 @@ export function buildConnectionCommands({
     mdnsLabel = 'mDNS (local network)',
 }) {
     const popt = port && port !== 22 ? `-p ${port} ` : '';
-    const cmds = addresses.map(addr => ({
+    const ranked = addresses.map(addr => ({
+        rank: commandRank(addr),
         label: `${addr.kind} · ${addr.iface}`,
         cmd: `ssh ${popt}${user}@${addr.ip}`,
     }));
 
     if (showMdns && mdnsActive && host) {
         const fqdn = host.endsWith('.local') ? host : `${host}.local`;
-        cmds.push({
+        ranked.push({
+            rank: MDNS_RANK,
             label: mdnsLabel,
             cmd: `ssh ${popt}${user}@${fqdn}`,
         });
     }
 
-    return cmds;
+    return ranked
+        .map((c, index) => ({...c, index}))
+        .sort((a, b) => a.rank - b.rank || a.index - b.index)
+        .map(({label, cmd}) => ({label, cmd}));
 }
 
 /**
- * Groups duplicate peer IPs while preserving order of first occurrence.
+ * Most copyable commands shown directly in the menu; the rest fold behind an expander.
+ */
+export const MAX_VISIBLE_COMMANDS = 3;
+
+/**
+ * Most peer rows shown directly in the menu; the rest fold behind an expander.
+ */
+export const MAX_VISIBLE_PEERS = 4;
+
+/**
+ * Splits menu rows into those shown directly and those folded behind a "N more" expander.
+ * Folding a single row would only swap it for an expander row of the same height, so a
+ * list that is one row over the limit is shown whole.
+ */
+export function splitOverflow(items, maxVisible) {
+    const limit = Math.max(1, maxVisible);
+    if (items.length <= limit + 1)
+        return {visible: items.slice(), hidden: []};
+    return {visible: items.slice(0, limit), hidden: items.slice(limit)};
+}
+
+const ipCollator = new Intl.Collator('en', {numeric: true});
+
+/**
+ * Groups duplicate peer IPs. `entries` is sorted by address so menu rows do not jump
+ * around between refreshes; `displayList` holds the matching row texts.
  */
 export function summarizePeers(peers) {
     const counts = new Map();
     for (const ip of peers)
         counts.set(ip, (counts.get(ip) ?? 0) + 1);
 
-    const displayList = [];
-    for (const [ip, count] of counts.entries())
-        displayList.push(count > 1 ? `${ip} (×${count})` : ip);
+    const entries = [...counts.entries()]
+        .map(([ip, count]) => ({ip, count}))
+        .sort((a, b) => ipCollator.compare(a.ip, b.ip));
 
     return {
         total: peers.length,
         uniquePeers: counts.size,
-        displayList,
+        entries,
+        displayList: entries.map(({ip, count}) => (count > 1 ? `${ip} (×${count})` : ip)),
     };
 }
 

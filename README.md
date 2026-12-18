@@ -9,9 +9,9 @@ A lightweight GNOME Shell extension for toggling the local OpenSSH server direct
 ## Features
 
 - **One-click SSH toggle in Quick Settings.** Start and stop your local OpenSSH server via `systemd` over System D-Bus with native GNOME Polkit authentication — no custom `pkexec` scripts or root helper wrappers.
-- **Copyable commands per interface.** Automatically discovers active network interfaces (`LAN`, `Wi-Fi`, `USB`, `Tailscale`, `ZeroTier`, `VPN`), skips virtual container/bridge interfaces (`docker*`, `podman*`, `veth*`, `virbr*`, …), and includes `hostname.local` when Avahi mDNS is active.
+- **Copyable commands per interface.** Automatically discovers active network interfaces (`LAN`, `Wi-Fi`, `USB`, `Tailscale`, `ZeroTier`, `VPN`), skips virtual container/bridge interfaces (`docker*`, `podman*`, `veth*`, `virbr*`, …), and includes `hostname.local` when Avahi mDNS is active. The most useful commands come first (the interface with the default route, then Tailscale, then mDNS); past three, the rest fold behind an expandable "N more addresses" row so the menu never runs off the screen.
 - **Host key verification.** Computes and displays the SHA-256 host key fingerprint (`ED25519` / `ECDSA` / `RSA`) directly in the menu; click to copy so connecting clients can verify trust on first login.
-- **Live session tracking.** Shows the active connection count in the tile subtitle and peer IP addresses in the expanded menu.
+- **Live session tracking.** Shows the active connection count in the tile subtitle and one row per connected host in the expanded menu; past four hosts, the rest fold behind an expandable "N more hosts" row.
 - **Clean shutdown.** Optionally terminates active remote SSH sessions via `systemd-logind` when turning SSH off so open shells do not outlive the toggle.
 - **Distro-agnostic.** Automatically detects `ssh.service` / `ssh.socket` (Debian, Ubuntu) or `sshd.service` / `sshd.socket` (Fedora, Arch, RHEL, openSUSE), including socket-configured or `sshd_config` (`Include`) TCP ports.
 - **GNOME 46 – 51 ready.** Pure ESM GJS + GTK4/Libadwaita preferences dialog, dark/light theme adaptive styling, and localization support (`en`, `vi`).

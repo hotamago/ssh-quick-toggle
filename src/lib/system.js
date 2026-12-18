@@ -4,8 +4,10 @@ import GLib from 'gi://GLib';
 import {
     buildConnectionCommands,
     formatHostKeyFingerprint,
+    parseDefaultRouteIfaces,
     parseIpAddresses,
     parseSsPeers,
+    prioritizeAddresses,
     resolveSshdPorts,
 } from './parsers.js';
 
@@ -134,15 +136,32 @@ export async function readSshPorts(socketPorts, portOverride, cancellable = null
     );
 }
 
+async function readDefaultRouteIfaces(ipBin, cancellable = null) {
+    try {
+        const res = await runCommand([ipBin, '-j', 'route', 'show', 'default'], cancellable);
+        return res.ok ? parseDefaultRouteIfaces(res.stdout) : [];
+    } catch (e) {
+        if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+            throw e;
+        return [];
+    }
+}
+
+/**
+ * Lists global addresses of real interfaces, those on the default-route interface first.
+ */
 export async function readAddresses(includeIpv6, cancellable = null) {
     const ipBin = findTool('ip');
     if (!ipBin)
         return [];
     try {
-        const res = await runCommand([ipBin, '-j', 'addr', 'show', 'up'], cancellable);
+        const [res, defaultIfaces] = await Promise.all([
+            runCommand([ipBin, '-j', 'addr', 'show', 'up'], cancellable),
+            readDefaultRouteIfaces(ipBin, cancellable),
+        ]);
         if (!res.ok)
             return [];
-        return parseIpAddresses(res.stdout, {includeIpv6});
+        return prioritizeAddresses(parseIpAddresses(res.stdout, {includeIpv6}), defaultIfaces);
     } catch (e) {
         if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
             throw e;

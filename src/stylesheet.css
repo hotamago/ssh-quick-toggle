@@ -12,3 +12,12 @@
   font-family: monospace;
   font-size: 0.9em;
 }
+
+.ssh-quick-toggle-peer {
+  font-family: monospace;
+}
+
+.popup-menu-item.ssh-quick-toggle-peer-row {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}

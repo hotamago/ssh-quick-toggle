@@ -10,7 +10,13 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-import {isAuthCancelledError, summarizePeers} from './lib/parsers.js';
+import {
+    MAX_VISIBLE_COMMANDS,
+    MAX_VISIBLE_PEERS,
+    isAuthCancelledError,
+    splitOverflow,
+    summarizePeers,
+} from './lib/parsers.js';
 import {collectSshStatus} from './lib/system.js';
 import {SystemdSshController} from './lib/systemd.js';
 
@@ -31,8 +37,18 @@ function createVerticalBox() {
     return box;
 }
 
-function infoItem(text) {
-    return new PopupMenu.PopupMenuItem(text, {reactive: false, can_focus: false});
+function infoItem(text, styleClass = null) {
+    const item = new PopupMenu.PopupMenuItem(text, {reactive: false, can_focus: false});
+    if (styleClass)
+        item.label.add_style_class_name(styleClass);
+    return item;
+}
+
+// One connected host per row, packed tighter than regular items so a long list stays short.
+function peerItem(text) {
+    const item = infoItem(text, 'ssh-quick-toggle-peer');
+    item.add_style_class_name('ssh-quick-toggle-peer-row');
+    return item;
 }
 
 function copyItem(text, caption, {fingerprint = false, onCopy = null} = {}) {
@@ -108,9 +124,20 @@ class SshIndicator extends SystemIndicator {
 
         this._systemd = new SystemdSshController(() => this.refresh());
 
+        // Folded groups ("N more addresses") the user has opened, by key, so a menu
+        // rebuild while the menu is up keeps them open. Cleared once the menu has
+        // closed, so the menu always opens compact.
+        this._expanded = new Set();
+        this._expanders = new Map();
+
         this._toggle.menu.connect('open-state-changed', (_menu, open) => {
             if (open)
                 this.refresh();
+        });
+        this._toggle.menu.connect('menu-closed', () => {
+            this._expanded.clear();
+            for (const expander of this._expanders.values())
+                expander.menu.close(false);
         });
 
         for (const key of SETTING_REFRESH_KEYS) {
@@ -286,10 +313,18 @@ class SshIndicator extends SystemIndicator {
 
         const sec = this._toggle.section;
         // Clear active hover state before removing children to avoid "already disposed" warnings.
-        for (const item of sec._getMenuItems()) {
+        const folded = [...this._expanders.values()].flatMap(e => e.menu._getMenuItems());
+        for (const item of [...sec._getMenuItems(), ...folded]) {
             if (item.active)
                 item.active = false;
         }
+        // Close open expanders first: the toggle menu keeps a reference to its open
+        // submenu and would later try to close it after it has been destroyed.
+        const reopen = new Set(this._expanded);
+        for (const expander of this._expanders.values())
+            expander.menu.close(false);
+        this._expanders.clear();
+        this._expanded = reopen;
         sec.removeAll();
 
         if (!st.installed) {
@@ -303,8 +338,14 @@ class SshIndicator extends SystemIndicator {
                 sec.addMenuItem(infoItem(_('No network IP address — check your connection.')));
 
             const onCopy = text => this._notify(_('Copied'), text);
-            for (const c of st.commands)
+            const commands = splitOverflow(st.commands, MAX_VISIBLE_COMMANDS);
+            for (const c of commands.visible)
                 sec.addMenuItem(copyItem(c.cmd, c.label, {onCopy}));
+            this._addExpander(sec, 'commands', ngettext(
+                '%d more address',
+                '%d more addresses',
+                commands.hidden.length,
+            ).format(commands.hidden.length), commands.hidden.map(c => copyItem(c.cmd, c.label, {onCopy})));
 
             sec.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
@@ -321,11 +362,23 @@ class SshIndicator extends SystemIndicator {
                 ));
             }
 
-            sec.addMenuItem(infoItem(
-                peerSummary.total > 0
-                    ? _('Connected: %s').format(peerSummary.displayList.join(', '))
-                    : _('No active sessions'),
-            ));
+            if (peerSummary.total > 0) {
+                sec.addMenuItem(infoItem(ngettext(
+                    '%d active session',
+                    '%d active sessions',
+                    peerSummary.total,
+                ).format(peerSummary.total), 'ssh-quick-toggle-caption'));
+                const peers = splitOverflow(peerSummary.displayList, MAX_VISIBLE_PEERS);
+                for (const text of peers.visible)
+                    sec.addMenuItem(peerItem(text));
+                this._addExpander(sec, 'peers', ngettext(
+                    '%d more host',
+                    '%d more hosts',
+                    peers.hidden.length,
+                ).format(peers.hidden.length), peers.hidden.map(peerItem));
+            } else {
+                sec.addMenuItem(infoItem(_('No active sessions')));
+            }
         }
 
         sec.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -335,6 +388,28 @@ class SshIndicator extends SystemIndicator {
             this._ext.openPreferences();
         });
         sec.addMenuItem(settingsItem);
+
+        for (const [key, expander] of this._expanders) {
+            if (this._expanded.has(key))
+                expander.menu.open(false);
+        }
+    }
+
+    // Folds rows past the visible limit behind a "N more …" row that expands in place.
+    _addExpander(section, key, title, items) {
+        if (items.length === 0)
+            return;
+        const expander = new PopupMenu.PopupSubMenuMenuItem(title);
+        for (const item of items)
+            expander.menu.addMenuItem(item);
+        expander.menu.connect('open-state-changed', (_menu, open) => {
+            if (open)
+                this._expanded.add(key);
+            else
+                this._expanded.delete(key);
+        });
+        section.addMenuItem(expander);
+        this._expanders.set(key, expander);
     }
 });
 

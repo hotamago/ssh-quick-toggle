@@ -122,8 +122,17 @@ msgstr ""
 
 #: src/extension.js
 #, javascript-format
-msgid "Connected: %s"
-msgstr ""
+msgid "%d more address"
+msgid_plural "%d more addresses"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/extension.js
+#, javascript-format
+msgid "%d more host"
+msgid_plural "%d more hosts"
+msgstr[0] ""
+msgstr[1] ""
 
 #: src/extension.js
 msgid "No active sessions"

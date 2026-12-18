@@ -7,17 +7,22 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+    MAX_VISIBLE_COMMANDS,
+    MAX_VISIBLE_PEERS,
     buildConnectionCommands,
     classifyInterface,
     formatHostKeyFingerprint,
     globToRegExp,
     isAuthCancelledError,
     isVirtualInterface,
+    parseDefaultRouteIfaces,
     parseIpAddresses,
     parseSocketListenPorts,
     parseSsPeers,
     pickVariantDict,
+    prioritizeAddresses,
     resolveSshdPorts,
+    splitOverflow,
     summarizePeers,
 } from '../src/lib/parsers.js';
 
@@ -215,7 +220,7 @@ test('buildConnectionCommands, summarizePeers, and isAuthCancelledError work as 
         user: 'alice',
         host: 'workstation',
         port: 2222,
-        addresses: [{iface: 'enp0s3', kind: 'LAN', ip: '192.168.1.20'}],
+        addresses: [{iface: 'enp0s3', kind: 'LAN', ip: '192.168.1.20', family: 'inet', defaultRoute: true}],
         mdnsActive: true,
         showMdns: true,
         mdnsLabel: 'mDNS (local network)',
@@ -225,9 +230,10 @@ test('buildConnectionCommands, summarizePeers, and isAuthCancelledError work as 
         {label: 'mDNS (local network)', cmd: 'ssh -p 2222 alice@workstation.local'},
     ]);
 
-    assert.deepEqual(summarizePeers(['10.0.2.2', '10.0.2.3', '10.0.2.2']), {
+    assert.deepEqual(summarizePeers(['10.0.2.3', '10.0.2.2', '10.0.2.2']), {
         total: 3,
         uniquePeers: 2,
+        entries: [{ip: '10.0.2.2', count: 2}, {ip: '10.0.2.3', count: 1}],
         displayList: ['10.0.2.2 (×2)', '10.0.2.3'],
     });
 
@@ -255,4 +261,106 @@ test('pickVariantDict unpacks only the requested properties', () => {
     assert.deepEqual(pickVariantDict(dict, ['ActiveState', 'Id', 'Missing']), {ActiveState: 'active', Id: 'ssh.service'});
     assert.deepEqual(unpacked, ['ActiveState', 'Id']);
     assert.deepEqual(pickVariantDict(dict, []), {});
+});
+
+test('parseDefaultRouteIfaces orders by metric and skips device-less routes', () => {
+    const routes = JSON.stringify([
+        {dst: 'default', gateway: '192.168.1.1', dev: 'wlp5s0', metric: 600, flags: []},
+        {dst: 'default', type: 'blackhole', metric: 10, flags: []},
+        {dst: 'default', type: 'unreachable', dev: 'lo', metric: 5, flags: []},
+        {dst: 'default', gateway: '192.168.1.1', dev: 'enp4s0', protocol: 'dhcp', metric: 100, flags: []},
+        {dst: 'default', gateway: '10.0.0.1', dev: 'enp4s0', metric: 700, flags: []},
+        {dst: 'default', gateway: '10.8.0.1', dev: 'tun0', flags: []},
+    ]);
+    assert.deepEqual(parseDefaultRouteIfaces(routes), ['tun0', 'enp4s0', 'wlp5s0']);
+    assert.deepEqual(parseDefaultRouteIfaces('[]'), []);
+    assert.deepEqual(parseDefaultRouteIfaces(''), []);
+    assert.deepEqual(parseDefaultRouteIfaces('not-json'), []);
+    assert.deepEqual(parseDefaultRouteIfaces('{}'), []);
+});
+
+test('prioritizeAddresses puts default-route interfaces first and flags them', () => {
+    const addresses = [
+        {iface: 'enp0s3', kind: 'LAN', ip: '10.0.2.15', family: 'inet'},
+        {iface: 'wlp2s0', kind: 'Wi-Fi', ip: '192.168.1.50', family: 'inet'},
+        {iface: 'wlp2s0', kind: 'Wi-Fi', ip: '2001:db8::50', family: 'inet6'},
+        {iface: 'tailscale0', kind: 'Tailscale', ip: '100.64.0.12', family: 'inet'},
+    ];
+    assert.deepEqual(prioritizeAddresses(addresses, ['wlp2s0']), [
+        {iface: 'wlp2s0', kind: 'Wi-Fi', ip: '192.168.1.50', family: 'inet', defaultRoute: true},
+        {iface: 'wlp2s0', kind: 'Wi-Fi', ip: '2001:db8::50', family: 'inet6', defaultRoute: true},
+        {iface: 'enp0s3', kind: 'LAN', ip: '10.0.2.15', family: 'inet', defaultRoute: false},
+        {iface: 'tailscale0', kind: 'Tailscale', ip: '100.64.0.12', family: 'inet', defaultRoute: false},
+    ]);
+    assert.deepEqual(
+        prioritizeAddresses(addresses, []).map(a => a.ip),
+        addresses.map(a => a.ip),
+        'no default route keeps the interface order',
+    );
+    assert.equal(addresses[0].defaultRoute, undefined, 'input objects are not modified');
+});
+
+test('buildConnectionCommands lists default route, Tailscale and mDNS first', () => {
+    const addresses = prioritizeAddresses([
+        {iface: 'enp0s3', kind: 'LAN', ip: '10.0.2.15', family: 'inet'},
+        {iface: 'wlp2s0', kind: 'Wi-Fi', ip: '192.168.1.50', family: 'inet'},
+        {iface: 'wlp2s0', kind: 'Wi-Fi', ip: '2001:db8::50', family: 'inet6'},
+        {iface: 'enx00112233', kind: 'USB', ip: '192.168.42.10', family: 'inet'},
+        {iface: 'tailscale0', kind: 'Tailscale', ip: '100.64.0.12', family: 'inet'},
+        {iface: 'tailscale0', kind: 'Tailscale', ip: 'fd7a:115c:a1e0::12', family: 'inet6'},
+    ], ['wlp2s0']);
+    const cmds = buildConnectionCommands({
+        user: 'bob',
+        host: 'desk',
+        addresses,
+        mdnsActive: true,
+        mdnsLabel: 'mDNS',
+    });
+    assert.deepEqual(cmds.map(c => c.cmd), [
+        'ssh bob@192.168.1.50',
+        'ssh bob@100.64.0.12',
+        'ssh bob@desk.local',
+        'ssh bob@2001:db8::50',
+        'ssh bob@10.0.2.15',
+        'ssh bob@192.168.42.10',
+        'ssh bob@fd7a:115c:a1e0::12',
+    ]);
+    assert.deepEqual(cmds[0], {label: 'Wi-Fi · wlp2s0', cmd: 'ssh bob@192.168.1.50'});
+
+    // With no default route (offline LAN), mDNS still comes before the plain interface list.
+    const offline = buildConnectionCommands({
+        user: 'bob',
+        host: 'desk.local',
+        addresses: prioritizeAddresses([
+            {iface: 'enp0s3', kind: 'LAN', ip: '10.0.2.15', family: 'inet'},
+            {iface: 'wlp2s0', kind: 'Wi-Fi', ip: '192.168.1.50', family: 'inet'},
+        ], []),
+        mdnsActive: true,
+        mdnsLabel: 'mDNS',
+    });
+    assert.deepEqual(offline.map(c => c.cmd), ['ssh bob@desk.local', 'ssh bob@10.0.2.15', 'ssh bob@192.168.1.50']);
+});
+
+test('splitOverflow folds only when at least two rows would be hidden', () => {
+    const rows = n => Array.from({length: n}, (_, i) => i);
+    assert.deepEqual(splitOverflow(rows(0), 3), {visible: [], hidden: []});
+    assert.deepEqual(splitOverflow(rows(3), 3), {visible: [0, 1, 2], hidden: []});
+    assert.deepEqual(splitOverflow(rows(4), 3), {visible: [0, 1, 2, 3], hidden: []});
+    assert.deepEqual(splitOverflow(rows(5), 3), {visible: [0, 1, 2], hidden: [3, 4]});
+    assert.equal(splitOverflow(rows(12), 4).hidden.length, 8);
+    // A limit below one still shows one row before folding.
+    assert.deepEqual(splitOverflow(rows(3), 0), {visible: [0], hidden: [1, 2]});
+
+    const items = rows(5);
+    splitOverflow(items, 2);
+    assert.deepEqual(items, rows(5), 'input is not modified');
+    assert.ok(MAX_VISIBLE_COMMANDS >= 2 && MAX_VISIBLE_PEERS >= 2);
+});
+
+test('summarizePeers sorts hosts numerically so rows stay put between refreshes', () => {
+    const summary = summarizePeers(['192.168.1.10', '192.168.1.9', '10.0.0.2', '192.168.1.10', '2001:db8::1']);
+    assert.equal(summary.total, 5);
+    assert.equal(summary.uniquePeers, 4);
+    assert.deepEqual(summary.displayList, ['10.0.0.2', '192.168.1.9', '192.168.1.10 (×2)', '2001:db8::1']);
+    assert.deepEqual(summarizePeers([]), {total: 0, uniquePeers: 0, entries: [], displayList: []});
 });

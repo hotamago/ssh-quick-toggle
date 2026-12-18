@@ -122,8 +122,15 @@ msgstr "Host key (đối chiếu khi máy kia hỏi)"
 
 #: src/extension.js
 #, javascript-format
-msgid "Connected: %s"
-msgstr "Đang kết nối: %s"
+msgid "%d more address"
+msgid_plural "%d more addresses"
+msgstr[0] "%d địa chỉ khác"
+
+#: src/extension.js
+#, javascript-format
+msgid "%d more host"
+msgid_plural "%d more hosts"
+msgstr[0] "%d máy khác"
 
 #: src/extension.js
 msgid "No active sessions"
