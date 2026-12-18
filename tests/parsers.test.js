@@ -16,6 +16,7 @@ import {
     parseIpAddresses,
     parseSocketListenPorts,
     parseSsPeers,
+    pickVariantDict,
     resolveSshdPorts,
     summarizePeers,
 } from '../src/lib/parsers.js';
@@ -233,4 +234,25 @@ test('buildConnectionCommands, summarizePeers, and isAuthCancelledError work as 
     assert.equal(isAuthCancelledError(new Error('GDBus.Error:org.freedesktop.PolicyKit1.Error.Failed: Authorization cancelled')), true);
     assert.equal(isAuthCancelledError(new Error('Authentication dialog was dismissed')), true);
     assert.equal(isAuthCancelledError(new Error('Unit ssh.service failed to start')), false);
+});
+
+test('pickVariantDict unpacks only the requested properties', () => {
+    const entries = {
+        ActiveState: 'active',
+        Id: 'ssh.service',
+        // systemd reports "infinity" as UINT64_MAX; unpacking it is what made GJS warn on every poll
+        JobTimeoutUSec: 18446744073709551615n,
+    };
+    const unpacked = [];
+    const dict = {
+        lookup_value(name, type) {
+            assert.equal(type, null);
+            if (!(name in entries))
+                return null;
+            return {recursiveUnpack: () => (unpacked.push(name), entries[name])};
+        },
+    };
+    assert.deepEqual(pickVariantDict(dict, ['ActiveState', 'Id', 'Missing']), {ActiveState: 'active', Id: 'ssh.service'});
+    assert.deepEqual(unpacked, ['ActiveState', 'Id']);
+    assert.deepEqual(pickVariantDict(dict, []), {});
 });

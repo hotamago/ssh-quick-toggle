@@ -1,7 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import {isAuthCancelledError, parseSocketListenPorts} from './parsers.js';
+import {isAuthCancelledError, parseSocketListenPorts, pickVariantDict} from './parsers.js';
 
 const SYSTEMD_BUS = 'org.freedesktop.systemd1';
 const SYSTEMD_PATH = '/org/freedesktop/systemd1';
@@ -111,7 +111,7 @@ export class SystemdSshController {
                     cancellable,
                 );
                 const [unitPath] = reply.deepUnpack();
-                const props = await this._getAllProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, cancellable);
+                const props = await this._getProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, ['LoadState', 'Id'], cancellable);
                 if (props.LoadState === 'loaded' && typeof props.Id === 'string') {
                     if (!this._units.has(props.Id)) {
                         this._units.set(props.Id, unitPath);
@@ -138,7 +138,7 @@ export class SystemdSshController {
                 cancellable,
             );
             const [avahiPath] = reply.deepUnpack();
-            const props = await this._getAllProps(SYSTEMD_BUS, avahiPath, SYSTEMD_UNIT_IFACE, cancellable);
+            const props = await this._getProps(SYSTEMD_BUS, avahiPath, SYSTEMD_UNIT_IFACE, ['LoadState'], cancellable);
             if (props.LoadState === 'loaded') {
                 this._avahiPath = avahiPath;
                 this._watchUnitProperties(avahiPath);
@@ -199,7 +199,8 @@ export class SystemdSshController {
         this._lastStates.clear();
     }
 
-    async _getAllProps(busName, objectPath, ifaceName, cancellable = null) {
+    // GetAll, then unpack only `names` (see pickVariantDict: unpacking every property floods the log).
+    async _getProps(busName, objectPath, ifaceName, names, cancellable = null) {
         const reply = await dbusCall(
             this._bus,
             busName,
@@ -212,8 +213,7 @@ export class SystemdSshController {
             QUERY_TIMEOUT_MS,
             cancellable,
         );
-        const [dict] = reply.recursiveUnpack();
-        return dict;
+        return pickVariantDict(reply.get_child_value(0), names);
     }
 
     async _getProp(busName, objectPath, ifaceName, propName, cancellable = null) {
@@ -251,7 +251,7 @@ export class SystemdSshController {
                 serviceUnit = id;
 
             try {
-                const props = await this._getAllProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, cancellable);
+                const props = await this._getProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, ['ActiveState'], cancellable);
                 if (isUnitActiveState(props.ActiveState)) {
                     if (isSocket) {
                         activeSockets.push(id);
@@ -276,7 +276,7 @@ export class SystemdSshController {
         let mdnsActive = false;
         if (this._avahiPath) {
             try {
-                const avahiProps = await this._getAllProps(SYSTEMD_BUS, this._avahiPath, SYSTEMD_UNIT_IFACE, cancellable);
+                const avahiProps = await this._getProps(SYSTEMD_BUS, this._avahiPath, SYSTEMD_UNIT_IFACE, ['ActiveState'], cancellable);
                 mdnsActive = avahiProps.ActiveState === 'active';
             } catch {
                 mdnsActive = false;
@@ -388,7 +388,7 @@ export class SystemdSshController {
                 pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, JOB_POLL_INTERVAL_MS, () => {
                     if (finished || !unitPath)
                         return GLib.SOURCE_REMOVE;
-                    this._getAllProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, cancellable).then(props => {
+                    this._getProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, ['ActiveState'], cancellable).then(props => {
                         if (finished)
                             return;
                         const active = isUnitActiveState(props.ActiveState);
@@ -445,7 +445,7 @@ export class SystemdSshController {
         const [sessions] = reply.deepUnpack();
         for (const [sessionId, , , , sessionPath] of sessions) {
             try {
-                const props = await this._getAllProps(LOGIN1_BUS, sessionPath, LOGIN1_SESSION_IFACE, cancellable);
+                const props = await this._getProps(LOGIN1_BUS, sessionPath, LOGIN1_SESSION_IFACE, ['Service', 'State', 'Remote'], cancellable);
                 const service = typeof props.Service === 'string' ? props.Service : '';
                 const state = typeof props.State === 'string' ? props.State : '';
                 if (props.Remote === true && service.startsWith('ssh') && state !== 'closing') {

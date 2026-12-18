@@ -512,3 +512,23 @@ export function isAuthCancelledError(err) {
     const msg = `${err.name ?? ''} ${err.message ?? err}`;
     return /cancel|dismiss|InteractionWasCancelled|Authorization could not be obtained|interactive authentication/i.test(msg);
 }
+
+/**
+ * Unpack only the named entries of an `a{sv}` GLib.Variant dictionary (e.g. a D-Bus `GetAll` reply).
+ * Unpacking the whole dictionary would convert every property, including systemd/logind uint64 values
+ * such as `JobTimeoutUSec` = UINT64_MAX, to JS numbers, and GJS logs a precision warning for each one
+ * on every poll. Missing names are left out of the result.
+ *
+ * @param {{lookup_value: (name: string, type: null) => ({recursiveUnpack: () => unknown} | null)}} dict
+ * @param {string[]} names
+ * @returns {Record<string, unknown>}
+ */
+export function pickVariantDict(dict, names) {
+    const out = {};
+    for (const name of names) {
+        const value = dict.lookup_value(name, null);
+        if (value !== null)
+            out[name] = value.recursiveUnpack();
+    }
+    return out;
+}
