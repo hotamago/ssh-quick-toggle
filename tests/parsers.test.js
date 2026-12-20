@@ -15,10 +15,10 @@ import {
     globToRegExp,
     isAuthCancelledError,
     isVirtualInterface,
-    parseDefaultRouteIfaces,
     parseIpAddresses,
+    parseProcNetRouteDefaults,
+    parseProcNetTcpPeers,
     parseSocketListenPorts,
-    parseSsPeers,
     pickVariantDict,
     prioritizeAddresses,
     resolveSshdPorts,
@@ -160,26 +160,40 @@ test('parseSocketListenPorts extracts TCP stream ports from systemd Socket Liste
     assert.deepEqual(parseSocketListenPorts(null), []);
 });
 
-test('parseSsPeers parses both 4-col and 5-col ss output and normalizes IPv6/IPv4-mapped peers', () => {
-    const out4 = [
-        '0      0      10.0.2.15:22        10.0.2.2:54321',
-        '0      0      [::ffff:192.168.1.10]:2222 [::ffff:192.168.1.99]:41000',
-        '0      0      [2001:db8::1]:22    [2001:db8::2]:60000',
-        '0      0      [fe80::1%eth0]:22   [fe80::2%eth0]:60001',
-        '0      0      10.0.2.15:443       1.1.1.1:443',
+test('parseProcNetTcpPeers reads established peers from /proc/net/tcp{,6}', () => {
+    const header = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode';
+    const tcp = [
+        header,
+        // 127.0.0.1:22 <- 10.0.0.2:40000, ESTABLISHED
+        '   0: 0100007F:0016 0200000A:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 1 1 0000000000000000 100 0 0 10 0',
+        // 0.0.0.0:22 listening (state 0A), no peer
+        '   1: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 2 1 0000000000000000 100 0 0 10 0',
+        // 127.0.0.1:8080 <- 10.0.0.2:54321, ESTABLISHED but not an SSH port
+        '   2: 0100007F:1F90 0200000A:D431 01 00000000:00000000 00:00000000 00000000  1000        0 3 1 0000000000000000 100 0 0 10 0',
+        // malformed: no state column
+        '   3: 0100007F:0016',
     ].join('\n');
-    assert.deepEqual(parseSsPeers(out4, [22, 2222]), [
-        '10.0.2.2',
-        '192.168.1.99',
-        '2001:db8::2',
-        'fe80::2',
-    ]);
+    assert.deepEqual(parseProcNetTcpPeers(tcp, [22]), ['10.0.0.2']);
 
-    const out5 = [
-        'ESTAB     0 0 10.0.2.15:22 10.0.2.2:54321',
-        'TIME-WAIT 0 0 10.0.2.15:22 10.0.2.9:11111',
+    const tcp6 = [
+        header,
+        // [::]:22 <- [2001:db8::5]:54321, ESTABLISHED
+        '   0: 00000000000000000000000000000000:0016 B80D0120000000000000000005000000:D431 01 00000000:00000000 00:00000000 00000000  1000        0 4 1 0000000000000000 100 0 0 10 0',
+        // [::]:22 <- [::ffff:192.168.1.10]:40000, ESTABLISHED
+        '   1: 00000000000000000000000000000000:0016 0000000000000000FFFF00000A01A8C0:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 5 1 0000000000000000 100 0 0 10 0',
     ].join('\n');
-    assert.deepEqual(parseSsPeers(out5, [22]), ['10.0.2.2']);
+    assert.deepEqual(parseProcNetTcpPeers(tcp6, [22]), ['2001:db8::5', '192.168.1.10']);
+
+    assert.deepEqual(parseProcNetTcpPeers('', [22]), []);
+    assert.deepEqual(parseProcNetTcpPeers(header, [22]), []);
+
+    // Custom port 2222 (0x08AE) only: the port-22 socket is ignored.
+    const custom = [
+        header,
+        '   0: 0100007F:08AE 0200000A:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 6 1 0000000000000000 100 0 0 10 0',
+        '   1: 0100007F:0016 0300000A:D431 01 00000000:00000000 00:00000000 00000000  1000        0 7 1 0000000000000000 100 0 0 10 0',
+    ].join('\n');
+    assert.deepEqual(parseProcNetTcpPeers(custom, [2222]), ['10.0.0.2']);
 });
 
 test('formatHostKeyFingerprint computes exact OpenSSH SHA256 fingerprint', () => {
@@ -263,20 +277,24 @@ test('pickVariantDict unpacks only the requested properties', () => {
     assert.deepEqual(pickVariantDict(dict, []), {});
 });
 
-test('parseDefaultRouteIfaces orders by metric and skips device-less routes', () => {
-    const routes = JSON.stringify([
-        {dst: 'default', gateway: '192.168.1.1', dev: 'wlp5s0', metric: 600, flags: []},
-        {dst: 'default', type: 'blackhole', metric: 10, flags: []},
-        {dst: 'default', type: 'unreachable', dev: 'lo', metric: 5, flags: []},
-        {dst: 'default', gateway: '192.168.1.1', dev: 'enp4s0', protocol: 'dhcp', metric: 100, flags: []},
-        {dst: 'default', gateway: '10.0.0.1', dev: 'enp4s0', metric: 700, flags: []},
-        {dst: 'default', gateway: '10.8.0.1', dev: 'tun0', flags: []},
-    ]);
-    assert.deepEqual(parseDefaultRouteIfaces(routes), ['tun0', 'enp4s0', 'wlp5s0']);
-    assert.deepEqual(parseDefaultRouteIfaces('[]'), []);
-    assert.deepEqual(parseDefaultRouteIfaces(''), []);
-    assert.deepEqual(parseDefaultRouteIfaces('not-json'), []);
-    assert.deepEqual(parseDefaultRouteIfaces('{}'), []);
+test('parseProcNetRouteDefaults orders by metric and skips non-default or down routes', () => {
+    const header = 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT';
+    const routes = [
+        header,
+        // default via 192.168.1.1 on wlp5s0, metric 600
+        'wlp5s0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0',
+        // 192.168.1.0/24 on wlp5s0, not a default route
+        'wlp5s0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0',
+        // default on tun0 without RTF_UP (Flags 0002)
+        'tun0\t00000000\t0100000A\t0002\t0\t0\t50\t00000000\t0\t0\t0',
+        // default via 192.168.1.1 on enp4s0, metric 100
+        'enp4s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0',
+        // duplicate default on enp4s0 with a worse metric
+        'enp4s0\t00000000\t0101A8C0\t0003\t0\t0\t700\t00000000\t0\t0\t0',
+    ].join('\n');
+    assert.deepEqual(parseProcNetRouteDefaults(routes), ['enp4s0', 'wlp5s0']);
+    assert.deepEqual(parseProcNetRouteDefaults(header), []);
+    assert.deepEqual(parseProcNetRouteDefaults(''), []);
 });
 
 test('prioritizeAddresses puts default-route interfaces first and flags them', () => {

@@ -17,7 +17,7 @@ import {
     splitOverflow,
     summarizePeers,
 } from './lib/parsers.js';
-import {collectSshStatus} from './lib/system.js';
+import {AddressReader, collectSshStatus} from './lib/system.js';
 import {SystemdSshController} from './lib/systemd.js';
 
 const SETTING_REFRESH_KEYS = [
@@ -123,6 +123,7 @@ class SshIndicator extends SystemIndicator {
         this._settingsSignalIds = [];
 
         this._systemd = new SystemdSshController(() => this.refresh());
+        this._addressReader = new AddressReader();
 
         // Folded groups ("N more addresses") the user has opened, by key, so a menu
         // rebuild while the menu is up keeps them open. Cleared once the menu has
@@ -131,13 +132,21 @@ class SshIndicator extends SystemIndicator {
         this._expanders = new Map();
 
         this._toggle.menu.connect('open-state-changed', (_menu, open) => {
-            if (open)
+            if (open) {
+                this._addressReader.invalidate();
                 this.refresh();
+            }
         });
         this._toggle.menu.connect('menu-closed', () => {
             this._expanded.clear();
             for (const expander of this._expanders.values())
                 expander.menu.close(false);
+        });
+
+        this._networkMonitor = Gio.NetworkMonitor.get_default();
+        this._networkChangedId = this._networkMonitor.connect('network-changed', () => {
+            this._addressReader.invalidate();
+            this.refresh();
         });
 
         for (const key of SETTING_REFRESH_KEYS) {
@@ -177,6 +186,10 @@ class SshIndicator extends SystemIndicator {
         this._destroyed = true;
         this._cancellable.cancel();
         this._setPollingEnabled(false);
+        if (this._networkChangedId) {
+            this._networkMonitor.disconnect(this._networkChangedId);
+            this._networkChangedId = 0;
+        }
         for (const id of this._settingsSignalIds)
             this._settings.disconnect(id);
         this._settingsSignalIds = [];
@@ -221,6 +234,7 @@ class SshIndicator extends SystemIndicator {
                 this._systemd,
                 this._settings,
                 _('mDNS (local network)'),
+                this._addressReader,
                 this._cancellable,
             );
             if (!this._destroyed)
@@ -283,6 +297,10 @@ class SshIndicator extends SystemIndicator {
     }
 
     _apply(st) {
+        // While SSH is off nothing reads addresses; drop the cache so the first
+        // status after SSH starts shows fresh ones.
+        if (!st.active)
+            this._addressReader.invalidate();
         this._state = st;
         this._syncIndicatorVisibility();
         this._toggle.checked = st.active;

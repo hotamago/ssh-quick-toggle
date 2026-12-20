@@ -354,24 +354,62 @@ export function parseSocketListenPorts(listenEntries) {
     return ports;
 }
 
-function extractPeerIp(endpoint) {
-    const idx = endpoint.lastIndexOf(':');
-    const rawHost = idx > 0 ? endpoint.slice(0, idx) : endpoint;
-    let host = rawHost.replace(/^\[|\]$/g, '');
-    if (host.toLowerCase().startsWith('::ffff:'))
-        host = host.slice(7);
-    const zoneIdx = host.indexOf('%');
-    if (zoneIdx >= 0)
-        host = host.slice(0, zoneIdx);
-    return host;
+// RFC 5952: lowercase, no leading zeros, longest run of two or more zero groups as `::`.
+function formatIpv6(bytes) {
+    const groups = [];
+    for (let i = 0; i < 16; i += 2)
+        groups.push((bytes[i] << 8) | bytes[i + 1]);
+
+    let bestStart = -1;
+    let bestLen = 0;
+    for (let i = 0; i < 8;) {
+        if (groups[i] !== 0) {
+            i++;
+            continue;
+        }
+        let end = i;
+        while (end < 8 && groups[end] === 0)
+            end++;
+        if (end - i > bestLen) {
+            bestStart = i;
+            bestLen = end - i;
+        }
+        i = end;
+    }
+
+    const hex = groups.map(group => group.toString(16));
+    if (bestLen < 2)
+        return hex.join(':');
+    return `${hex.slice(0, bestStart).join(':')}::${hex.slice(bestStart + bestLen).join(':')}`;
+}
+
+// /proc/net/tcp* stores each 32-bit word of an address in little-endian byte order.
+function decodeProcNetAddress(hex) {
+    if (!/^[0-9A-Fa-f]{8}$/.test(hex) && !/^[0-9A-Fa-f]{32}$/.test(hex))
+        return '';
+
+    const bytes = [];
+    for (let i = 0; i < hex.length; i += 8) {
+        const word = Number.parseInt(hex.slice(i, i + 8), 16);
+        bytes.push(word & 0xff, (word >>> 8) & 0xff, (word >>> 16) & 0xff, (word >>> 24) & 0xff);
+    }
+
+    if (bytes.length === 4)
+        return bytes.join('.');
+
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d) is reported as plain IPv4.
+    if (bytes.slice(0, 10).every(byte => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff)
+        return bytes.slice(12).join('.');
+
+    return formatIpv6(bytes);
 }
 
 /**
- * Parses `ss -Htn state established` (or `ss -Htn`) stdout and returns peer IPs
- * connected to any of the specified SSH server ports.
+ * Parses `/proc/net/tcp` or `/proc/net/tcp6` and returns peer IPs of ESTABLISHED
+ * sockets whose local port is one of the SSH server ports.
  */
-export function parseSsPeers(ssStdout, ports) {
-    if (!ssStdout || !ssStdout.trim())
+export function parseProcNetTcpPeers(text, ports) {
+    if (!text || !text.trim())
         return [];
 
     const portSet = new Set(
@@ -383,28 +421,24 @@ export function parseSsPeers(ssStdout, ports) {
         portSet.add(22);
 
     const peers = [];
-    for (const rawLine of ssStdout.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line)
-            continue;
-        const cols = line.split(/\s+/);
+    for (const rawLine of text.split(/\r?\n/)) {
+        const cols = rawLine.trim().split(/\s+/);
         if (cols.length < 4)
             continue;
-        // 5-column `ss -Htn` includes State in col 0; 4-column `ss -Htn state established` starts with Recv-Q digits.
-        if (cols.length >= 5 && !/^\d+$/.test(cols[0]) && cols[0] !== 'ESTAB')
+        // sl local_address rem_address st ...; state 01 is ESTABLISHED.
+        if (cols[3] !== '01')
             continue;
 
-        const local = cols[cols.length - 2];
-        const peer = cols[cols.length - 1];
-        const portMatch = local.match(/:(\d+)$/);
-        if (!portMatch)
+        const local = cols[1].split(':');
+        if (local.length !== 2 || !/^[0-9A-Fa-f]{1,4}$/.test(local[1]))
+            continue;
+        if (!portSet.has(Number.parseInt(local[1], 16)))
             continue;
 
-        const localPort = Number.parseInt(portMatch[1], 10);
-        if (!portSet.has(localPort))
+        const remote = cols[2].split(':');
+        if (remote.length !== 2)
             continue;
-
-        const ip = extractPeerIp(peer);
+        const ip = decodeProcNetAddress(remote[0]);
         if (ip)
             peers.push(ip);
     }
@@ -456,39 +490,34 @@ export function formatHostKeyFingerprint(pubContent, {base64Decode, sha256Hex, b
 }
 
 /**
- * Parses JSON output from `ip -j route show default` into the interface names that carry
- * a default route, lowest metric first. Routes without a device (blackhole, unreachable,
- * prohibit) are skipped.
+ * Parses `/proc/net/route` into the interface names that carry a default route,
+ * lowest metric first. A default route has Destination and Mask 00000000 and the
+ * RTF_UP flag set.
  */
-export function parseDefaultRouteIfaces(jsonText) {
-    if (!jsonText || !jsonText.trim())
-        return [];
-
-    let routes;
-    try {
-        routes = JSON.parse(jsonText);
-    } catch {
-        return [];
-    }
-    if (!Array.isArray(routes))
+export function parseProcNetRouteDefaults(text) {
+    if (!text || !text.trim())
         return [];
 
     const candidates = [];
-    routes.forEach((route, index) => {
-        const dev = typeof route?.dev === 'string' ? route.dev : '';
-        if (!dev)
+    text.split(/\r?\n/).forEach((rawLine, index) => {
+        const cols = rawLine.trim().split(/\s+/);
+        if (cols.length < 8)
             return;
-        if (route.type && route.type !== 'unicast')
+        const [iface, destination, , flags, , , metric, mask] = cols;
+        if (destination !== '00000000' || mask !== '00000000')
             return;
-        const metric = Number.isFinite(route.metric) ? route.metric : 0;
-        candidates.push({dev, metric, index});
+        if (!/^[0-9A-Fa-f]+$/.test(flags) || !/^\d+$/.test(metric))
+            return;
+        if ((Number.parseInt(flags, 16) & 0x1) === 0)
+            return;
+        candidates.push({iface, metric: Number.parseInt(metric, 10), index});
     });
     candidates.sort((a, b) => a.metric - b.metric || a.index - b.index);
 
     const out = [];
-    for (const {dev} of candidates) {
-        if (!out.includes(dev))
-            out.push(dev);
+    for (const {iface} of candidates) {
+        if (!out.includes(iface))
+            out.push(iface);
     }
     return out;
 }

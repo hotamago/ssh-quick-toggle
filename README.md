@@ -21,7 +21,7 @@ A lightweight GNOME Shell extension for toggling the local OpenSSH server direct
 - **GNOME Shell:** `46`, `47`, `48`, `49`, `50`, or `51`
 - **System services:** `systemd` and `systemd-logind`
 - **OpenSSH Server:** `openssh-server` (Debian/Ubuntu/Fedora) or `openssh` (Arch Linux)
-- **Tools:** `iproute2` (`ip` and `ss`), `glib-compile-schemas` (for installation)
+- **Tools:** `iproute2` (`ip`), `glib-compile-schemas` (for installation)
 
 ## Installation
 
@@ -78,7 +78,7 @@ Open settings directly from **Settings…** at the bottom of the SSH Quick Setti
 Instead of wrapping `systemctl` inside a privileged helper script invoked via `pkexec`, SSH Quick Toggle talks directly to `org.freedesktop.systemd1` and `org.freedesktop.login1` over System D-Bus with `ALLOW_INTERACTIVE_AUTHORIZATION`.
 
 - **Zero background polling when off:** When SSH is inactive, the extension subscribes to systemd `PropertiesChanged` events and consumes zero periodic subprocess calls.
-- **Asynchronous I/O:** Network interfaces (`ip -j`), listening sockets (`ss -Htn`), `sshd_config` parsing, and SHA-256 host key hashing (`GLib.compute_checksum_for_data`) run asynchronously without blocking the GNOME Shell compositor thread.
+- **Asynchronous I/O:** Active sessions and the default route are read from `/proc/net` (no `ss`), `ip -j addr` runs only when the network changes or the menu opens, and `sshd_config` parsing and SHA-256 host key hashing (`GLib.compute_checksum_for_data`) run asynchronously without blocking the GNOME Shell compositor thread.
 - **Strict teardown:** All D-Bus subscriptions, timeouts, `Gio.Cancellable` handles, and settings signals are cleaned up in `disable()`.
 
 ## Development

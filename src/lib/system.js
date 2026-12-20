@@ -4,9 +4,9 @@ import GLib from 'gi://GLib';
 import {
     buildConnectionCommands,
     formatHostKeyFingerprint,
-    parseDefaultRouteIfaces,
     parseIpAddresses,
-    parseSsPeers,
+    parseProcNetRouteDefaults,
+    parseProcNetTcpPeers,
     prioritizeAddresses,
     resolveSshdPorts,
 } from './parsers.js';
@@ -136,36 +136,63 @@ export async function readSshPorts(socketPorts, portOverride, cancellable = null
     );
 }
 
-async function readDefaultRouteIfaces(ipBin, cancellable = null) {
-    try {
-        const res = await runCommand([ipBin, '-j', 'route', 'show', 'default'], cancellable);
-        return res.ok ? parseDefaultRouteIfaces(res.stdout) : [];
-    } catch (e) {
-        if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-            throw e;
-        return [];
-    }
-}
-
 /**
- * Lists global addresses of real interfaces, those on the default-route interface first.
+ * Caches the address list so `ip -j addr show up` runs only after invalidate() or an
+ * IPv6 toggle change, never on every status poll.
  */
-export async function readAddresses(includeIpv6, cancellable = null) {
-    const ipBin = findTool('ip');
-    if (!ipBin)
-        return [];
-    try {
-        const [res, defaultIfaces] = await Promise.all([
-            runCommand([ipBin, '-j', 'addr', 'show', 'up'], cancellable),
-            readDefaultRouteIfaces(ipBin, cancellable),
-        ]);
-        if (!res.ok)
+export class AddressReader {
+    constructor() {
+        this._cache = null;
+        this._includeIpv6 = false;
+        this._inflight = null;
+        this._generation = 0;
+    }
+
+    invalidate() {
+        this._cache = null;
+        this._generation++;
+    }
+
+    async read(includeIpv6, cancellable = null) {
+        if (this._cache && this._includeIpv6 === includeIpv6)
+            return this._cache;
+        if (this._inflight)
+            return this._inflight;
+
+        const generation = this._generation;
+        this._inflight = this._read(includeIpv6, cancellable, generation);
+        try {
+            return await this._inflight;
+        } finally {
+            this._inflight = null;
+        }
+    }
+
+    async _read(includeIpv6, cancellable, generation) {
+        const ipBin = findTool('ip');
+        if (!ipBin)
             return [];
-        return prioritizeAddresses(parseIpAddresses(res.stdout, {includeIpv6}), defaultIfaces);
-    } catch (e) {
-        if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-            throw e;
-        return [];
+        try {
+            const [res, routeText] = await Promise.all([
+                runCommand([ipBin, '-j', 'addr', 'show', 'up'], cancellable),
+                readFileText('/proc/net/route', cancellable),
+            ]);
+            if (!res.ok)
+                return [];
+            const addresses = prioritizeAddresses(
+                parseIpAddresses(res.stdout, {includeIpv6}),
+                parseProcNetRouteDefaults(routeText),
+            );
+            if (generation === this._generation) {
+                this._cache = addresses;
+                this._includeIpv6 = includeIpv6;
+            }
+            return addresses;
+        } catch (e) {
+            if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                throw e;
+            return [];
+        }
     }
 }
 
@@ -188,14 +215,15 @@ export async function readHostKeyFingerprint(cancellable = null) {
 }
 
 export async function readActivePeers(ports, cancellable = null) {
-    const ssBin = findTool('ss');
-    if (!ssBin)
-        return [];
     try {
-        const res = await runCommand([ssBin, '-Htn', 'state', 'established'], cancellable);
-        if (!res.ok)
-            return [];
-        return parseSsPeers(res.stdout, ports);
+        const [tcp, tcp6] = await Promise.all([
+            readFileText('/proc/net/tcp', cancellable),
+            readFileText('/proc/net/tcp6', cancellable),
+        ]);
+        return [
+            ...parseProcNetTcpPeers(tcp, ports),
+            ...parseProcNetTcpPeers(tcp6, ports),
+        ];
     } catch (e) {
         if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
             throw e;
@@ -204,9 +232,9 @@ export async function readActivePeers(ports, cancellable = null) {
 }
 
 /**
- * Collects current SSH status without spawning ip/ss or reading host keys when inactive.
+ * Collects current SSH status without spawning processes or reading host keys when inactive.
  */
-export async function collectSshStatus(systemd, settings, mdnsLabel, cancellable = null) {
+export async function collectSshStatus(systemd, settings, mdnsLabel, addressReader, cancellable = null) {
     const unitState = await systemd.getState(cancellable);
     const userOverride = settings.get_string('username-override').trim();
     const user = userOverride || GLib.get_user_name();
@@ -237,7 +265,7 @@ export async function collectSshStatus(systemd, settings, mdnsLabel, cancellable
     const primaryPort = ports[0] ?? 22;
 
     const [addresses, fingerprint, peers] = await Promise.all([
-        readAddresses(showIpv6, cancellable),
+        addressReader.read(showIpv6, cancellable),
         showFingerprint ? readHostKeyFingerprint(cancellable) : Promise.resolve(''),
         readActivePeers(ports, cancellable),
     ]);
