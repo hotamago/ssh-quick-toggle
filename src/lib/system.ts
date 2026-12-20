@@ -9,7 +9,11 @@ import {
     parseProcNetTcpPeers,
     prioritizeAddresses,
     resolveSshdPorts,
-} from './parsers.js';
+    type ConnectionCommand,
+    type CryptoHelpers,
+    type PrioritizedAddress,
+} from './parsers.ts';
+import type {SystemdSshController, SystemdUnitState} from './systemd.ts';
 
 const HOST_KEY_CANDIDATES = [
     '/etc/ssh/ssh_host_ed25519_key.pub',
@@ -19,7 +23,42 @@ const HOST_KEY_CANDIDATES = [
 
 const textDecoder = new TextDecoder();
 
-function findTool(name) {
+interface CommandResult {
+    ok: boolean;
+    stdout: string;
+    stderr: string;
+}
+
+/** Current SSH server state as shown in the menu. */
+export interface SshStatus {
+    installed: boolean;
+    active: boolean;
+    user: string;
+    host: string;
+    port: number;
+    ports: number[];
+    addresses: PrioritizedAddress[];
+    commands: ConnectionCommand[];
+    fingerprint: string;
+    peers: string[];
+    mdnsActive: boolean;
+}
+
+/**
+ * GIO throws GLib.Error; plain JS code throws Error. Both carry a string message.
+ */
+export function errorMessage(err: unknown): string {
+    if (typeof err === 'object' && err !== null && 'message' in err && typeof err.message === 'string')
+        return err.message;
+    return String(err);
+}
+
+/** True for the GIO cancellation error that teardown paths must not log. */
+export function isCancelledError(err: unknown): boolean {
+    return err instanceof GLib.Error && err.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED);
+}
+
+function findTool(name: string): string | null {
     const inPath = GLib.find_program_in_path(name);
     if (inPath)
         return inPath;
@@ -31,9 +70,9 @@ function findTool(name) {
     return null;
 }
 
-function runCommand(argv, cancellable = null) {
+function runCommand(argv: string[], cancellable: Gio.Cancellable | null = null): Promise<CommandResult> {
     return new Promise((resolve, reject) => {
-        let proc;
+        let proc: Gio.Subprocess;
         try {
             proc = Gio.Subprocess.new(
                 argv,
@@ -44,11 +83,11 @@ function runCommand(argv, cancellable = null) {
             return;
         }
 
-        proc.communicate_utf8_async(null, cancellable, (p, res) => {
+        proc.communicate_utf8_async(null, cancellable, (_p, res) => {
             try {
-                const [, stdout, stderr] = p.communicate_utf8_finish(res);
+                const [, stdout, stderr] = proc.communicate_utf8_finish(res);
                 resolve({
-                    ok: p.get_successful(),
+                    ok: proc.get_successful(),
                     stdout: stdout ?? '',
                     stderr: stderr ?? '',
                 });
@@ -59,15 +98,15 @@ function runCommand(argv, cancellable = null) {
     });
 }
 
-function readFileText(path, cancellable = null) {
+function readFileText(path: string, cancellable: Gio.Cancellable | null = null): Promise<string | null> {
     return new Promise((resolve, reject) => {
         const file = Gio.File.new_for_path(path);
-        file.load_contents_async(cancellable, (f, res) => {
+        file.load_contents_async(cancellable, (_f, res) => {
             try {
-                const [ok, contents] = f.load_contents_finish(res);
+                const [ok, contents] = file.load_contents_finish(res);
                 resolve(ok ? textDecoder.decode(contents) : null);
             } catch (e) {
-                if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                if (isCancelledError(e))
                     reject(e);
                 else
                     resolve(null);
@@ -76,7 +115,7 @@ function readFileText(path, cancellable = null) {
     });
 }
 
-function listDir(path, cancellable = null) {
+function listDir(path: string, cancellable: Gio.Cancellable | null = null): Promise<string[]> {
     return new Promise((resolve, reject) => {
         const dir = Gio.File.new_for_path(path);
         dir.enumerate_children_async(
@@ -84,23 +123,23 @@ function listDir(path, cancellable = null) {
             Gio.FileQueryInfoFlags.NONE,
             GLib.PRIORITY_DEFAULT,
             cancellable,
-            (d, res) => {
-                let enumerator;
+            (_d, res) => {
+                let enumerator: Gio.FileEnumerator;
                 try {
-                    enumerator = d.enumerate_children_finish(res);
+                    enumerator = dir.enumerate_children_finish(res);
                 } catch (e) {
-                    if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                    if (isCancelledError(e))
                         reject(e);
                     else
                         resolve([]);
                     return;
                 }
 
-                const names = [];
-                const nextBatch = () => {
-                    enumerator.next_files_async(64, GLib.PRIORITY_DEFAULT, cancellable, (eObj, batchRes) => {
+                const names: string[] = [];
+                const nextBatch = (): void => {
+                    enumerator.next_files_async(64, GLib.PRIORITY_DEFAULT, cancellable, (_eObj, batchRes) => {
                         try {
-                            const files = eObj.next_files_finish(batchRes);
+                            const files = enumerator.next_files_finish(batchRes);
                             if (!files || files.length === 0) {
                                 enumerator.close_async(GLib.PRIORITY_DEFAULT, null, null);
                                 resolve(names);
@@ -111,7 +150,7 @@ function listDir(path, cancellable = null) {
                             nextBatch();
                         } catch (err) {
                             enumerator.close_async(GLib.PRIORITY_DEFAULT, null, null);
-                            if (err.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                            if (isCancelledError(err))
                                 reject(err);
                             else
                                 resolve(names);
@@ -124,7 +163,7 @@ function listDir(path, cancellable = null) {
     });
 }
 
-export async function readSshPorts(socketPorts, portOverride, cancellable = null) {
+export async function readSshPorts(socketPorts: number[], portOverride: number, cancellable: Gio.Cancellable | null = null): Promise<number[]> {
     if (portOverride > 0)
         return [portOverride];
     if (Array.isArray(socketPorts) && socketPorts.length > 0)
@@ -141,19 +180,17 @@ export async function readSshPorts(socketPorts, portOverride, cancellable = null
  * IPv6 toggle change, never on every status poll.
  */
 export class AddressReader {
-    constructor() {
-        this._cache = null;
-        this._includeIpv6 = false;
-        this._inflight = null;
-        this._generation = 0;
-    }
+    private _cache: PrioritizedAddress[] | null = null;
+    private _includeIpv6 = false;
+    private _inflight: Promise<PrioritizedAddress[]> | null = null;
+    private _generation = 0;
 
-    invalidate() {
+    invalidate(): void {
         this._cache = null;
         this._generation++;
     }
 
-    async read(includeIpv6, cancellable = null) {
+    async read(includeIpv6: boolean, cancellable: Gio.Cancellable | null = null): Promise<PrioritizedAddress[]> {
         if (this._cache && this._includeIpv6 === includeIpv6)
             return this._cache;
         if (this._inflight)
@@ -168,7 +205,7 @@ export class AddressReader {
         }
     }
 
-    async _read(includeIpv6, cancellable, generation) {
+    private async _read(includeIpv6: boolean, cancellable: Gio.Cancellable | null, generation: number): Promise<PrioritizedAddress[]> {
         const ipBin = findTool('ip');
         if (!ipBin)
             return [];
@@ -189,17 +226,18 @@ export class AddressReader {
             }
             return addresses;
         } catch (e) {
-            if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+            if (isCancelledError(e))
                 throw e;
             return [];
         }
     }
 }
 
-export async function readHostKeyFingerprint(cancellable = null) {
-    const crypto = {
+export async function readHostKeyFingerprint(cancellable: Gio.Cancellable | null = null): Promise<string> {
+    const crypto: CryptoHelpers = {
         base64Decode: GLib.base64_decode,
-        sha256Hex: bytes => GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes),
+        // compute_checksum_for_data only returns null for an invalid checksum type, which cannot happen here.
+        sha256Hex: bytes => GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes) as string,
         base64Encode: GLib.base64_encode,
     };
 
@@ -214,7 +252,7 @@ export async function readHostKeyFingerprint(cancellable = null) {
     return '';
 }
 
-export async function readActivePeers(ports, cancellable = null) {
+export async function readActivePeers(ports: number[], cancellable: Gio.Cancellable | null = null): Promise<string[]> {
     try {
         const [tcp, tcp6] = await Promise.all([
             readFileText('/proc/net/tcp', cancellable),
@@ -225,7 +263,7 @@ export async function readActivePeers(ports, cancellable = null) {
             ...parseProcNetTcpPeers(tcp6, ports),
         ];
     } catch (e) {
-        if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+        if (isCancelledError(e))
             throw e;
         return [];
     }
@@ -234,8 +272,14 @@ export async function readActivePeers(ports, cancellable = null) {
 /**
  * Collects current SSH status without spawning processes or reading host keys when inactive.
  */
-export async function collectSshStatus(systemd, settings, mdnsLabel, addressReader, cancellable = null) {
-    const unitState = await systemd.getState(cancellable);
+export async function collectSshStatus(
+    systemd: SystemdSshController,
+    settings: Gio.Settings,
+    mdnsLabel: string,
+    addressReader: AddressReader,
+    cancellable: Gio.Cancellable | null = null,
+): Promise<SshStatus> {
+    const unitState: SystemdUnitState = await systemd.getState(cancellable);
     const userOverride = settings.get_string('username-override').trim();
     const user = userOverride || GLib.get_user_name();
     const host = GLib.get_host_name();

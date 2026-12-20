@@ -76,9 +76,14 @@ command -v glib-compile-schemas >/dev/null 2>&1 || {
   exit 1
 }
 
+if [ ! -f "$ROOT_DIR/dist/extension.js" ]; then
+  echo "Error: dist/ is not built. Run 'npm run build' first." >&2
+  exit 1
+fi
+
 rm -rf "$EXT_DIR"
 mkdir -p "$EXT_DIR"
-cp -r "$ROOT_DIR/src/." "$EXT_DIR/"
+cp -r "$ROOT_DIR/dist/." "$EXT_DIR/"
 
 if [ -d "$ROOT_DIR/po" ]; then
   if command -v msgfmt >/dev/null 2>&1; then

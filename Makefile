@@ -16,12 +16,13 @@ pack:
 	./scripts/pack.sh
 
 check:
-	node --check src/extension.js src/prefs.js src/lib/parsers.js src/lib/system.js src/lib/systemd.js scripts/compile-mo.mjs tests/parsers.test.js
+	npm run check
+	node --check scripts/compile-mo.mjs
 	bash -n scripts/install.sh scripts/pack.sh
-	glib-compile-schemas --strict --dry-run src/schemas
+	glib-compile-schemas --strict --dry-run data/schemas
 
 test: check
-	node --test tests/*.test.js
+	npm test
 
 clean:
-	rm -rf dist $(UUID).shell-extension.zip src/schemas/gschemas.compiled src/locale
+	rm -rf dist $(UUID).shell-extension.zip

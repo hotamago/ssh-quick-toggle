@@ -14,16 +14,22 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.18'
 
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglib2.0-bin gettext zip python3
 
-      - name: Syntax & schema checks
-        run: make check
+      - name: Install npm dependencies
+        run: npm ci
 
-      - name: Unit tests
-        run: node --test tests/*.test.js
+      - name: Typecheck, unit tests, build
+        run: npm run ci
+
+      - name: Shell and schema checks
+        run: |
+          node --check scripts/compile-mo.mjs
+          bash -n scripts/install.sh scripts/pack.sh
+          glib-compile-schemas --strict --dry-run data/schemas
 
       - name: Verify locale compilation
         run: |

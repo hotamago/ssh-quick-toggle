@@ -1,5 +1,7 @@
+node_modules/
 dist/
 *.zip
 *.mo
 gschemas.compiled
 .DS_Store
+/.headless/

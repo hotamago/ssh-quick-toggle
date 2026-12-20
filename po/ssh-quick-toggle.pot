@@ -16,216 +16,216 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Off"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH Server"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Allow remote connections via SSH"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "mDNS (local network)"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Starting…"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Stopping…"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH Quick Toggle"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Failed to change SSH server state."
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH server enabled"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid ""
 "%s\n"
 "Password: login password of %s"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "No network IP address detected yet."
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Not installed"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "%d active session"
 msgid_plural "%d active sessions"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "No network IP"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "OpenSSH server is not installed."
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Install openssh-server (Ubuntu/Debian/Fedora) or openssh (Arch)."
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH server is currently off."
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Turn on to accept incoming SSH connections."
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "No network IP address — check your connection."
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Copied"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "Account: %s · Port %d"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "Account: %s"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Host key (compare on client prompt)"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "%d more address"
 msgid_plural "%d more addresses"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "%d more host"
 msgid_plural "%d more hosts"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "No active sessions"
 msgstr ""
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Settings…"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "General"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Behavior"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Disconnect active sessions on stop"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Terminate open remote SSH sessions via logind when stopping the server"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show top-bar indicator"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Display an icon in the system panel while SSH is running"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show desktop notifications"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Notify when enabling SSH or copying connection commands"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Refresh interval (seconds)"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "How often to check network addresses and active sessions while SSH is on"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Connection Details"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show host key fingerprint"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Display the SHA-256 server fingerprint in the Quick Settings menu"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show mDNS command"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Include hostname.local when Avahi mDNS is active"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show IPv6 addresses"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Include global IPv6 addresses alongside IPv4 commands"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Overrides"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Leave Port at 0 and Username blank to auto-detect values from the system."
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Port override"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Custom TCP port shown in generated ssh commands (0 = auto-detect)"
 msgstr ""
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Username override"
 msgstr ""

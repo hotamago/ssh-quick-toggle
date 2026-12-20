@@ -22,6 +22,7 @@ A lightweight GNOME Shell extension for toggling the local OpenSSH server direct
 - **System services:** `systemd` and `systemd-logind`
 - **OpenSSH Server:** `openssh-server` (Debian/Ubuntu/Fedora) or `openssh` (Arch Linux)
 - **Tools:** `iproute2` (`ip`), `glib-compile-schemas` (for installation)
+- **Build tools:** Node.js 22.18+ and npm (building from source)
 
 ## Installation
 
@@ -30,6 +31,8 @@ A lightweight GNOME Shell extension for toggling the local OpenSSH server direct
 ```sh
 git clone https://github.com/hotamago/ssh-quick-toggle.git
 cd ssh-quick-toggle
+npm ci
+npm run build
 ./scripts/install.sh
 gnome-extensions enable ssh-quick-toggle@hotamago.github.io
 ```
@@ -45,6 +48,7 @@ sudo ./scripts/install.sh --system
 ### Packaging a bundle `.zip`
 
 ```sh
+npm run build
 ./scripts/pack.sh
 # -> dist/ssh-quick-toggle@hotamago.github.io.shell-extension.zip
 gnome-extensions install --force dist/ssh-quick-toggle@hotamago.github.io.shell-extension.zip
@@ -83,11 +87,17 @@ Instead of wrapping `systemctl` inside a privileged helper script invoked via `p
 
 ## Development
 
+The extension is written in strict TypeScript and compiled 1:1 to ES modules for GJS by `tsc`.
+
 ```sh
-make check    # Syntax-check JS/shell files and validate GSettings XML strictly
-make test     # Run unit tests (node --test)
-make pack     # Build dist/ssh-quick-toggle@hotamago.github.io.shell-extension.zip
+npm ci         # Install the TypeScript toolchain
+npm run check  # Typecheck sources and tests
+npm test       # Run unit tests (node --test)
+npm run build  # Compile src/ into dist/ (plus data/, schemas and translations)
+npm run ci     # check + test + build
 ```
+
+`./scripts/install.sh` and `./scripts/pack.sh` work on the built `dist/` directory, so run `npm run build` first.
 
 ## License
 

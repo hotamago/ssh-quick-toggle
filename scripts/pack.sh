@@ -9,7 +9,12 @@ OUT_ZIP="$DIST_DIR/${UUID}.shell-extension.zip"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
-cp -r "$ROOT_DIR/src/." "$STAGE_DIR/"
+if [ ! -f "$ROOT_DIR/dist/extension.js" ]; then
+  echo "Error: dist/ is not built. Run 'npm run build' first." >&2
+  exit 1
+fi
+
+cp -r "$ROOT_DIR/dist/." "$STAGE_DIR/"
 
 if [ -d "$ROOT_DIR/po" ]; then
   if command -v msgfmt >/dev/null 2>&1; then

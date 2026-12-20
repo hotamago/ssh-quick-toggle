@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import {createHash, randomBytes} from 'node:crypto';
+import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
 
 import {
@@ -24,7 +24,9 @@ import {
     resolveSshdPorts,
     splitOverflow,
     summarizePeers,
-} from '../src/lib/parsers.js';
+    type Address,
+    type CryptoHelpers,
+} from '../src/lib/parsers.ts';
 
 test('isVirtualInterface identifies loopback and virtual/container bridges', () => {
     for (const v of [
@@ -119,7 +121,7 @@ test('globToRegExp matches filenames cleanly', () => {
 });
 
 test('resolveSshdPorts follows Include globs lexicographically, stops at Match, handles cycles', async () => {
-    const files = new Map([
+    const files = new Map<string, string>([
         [
             '/etc/ssh/sshd_config',
             [
@@ -135,7 +137,7 @@ test('resolveSshdPorts follows Include globs lexicographically, stops at Match, 
         ['/etc/ssh/sshd_config.d/readme.txt', 'Port 8888\n'],
         ['/etc/ssh/sshd_config.d/extra.cfg', 'Port 2222\nPort 2244\n'],
     ]);
-    const dirs = new Map([
+    const dirs = new Map<string, string[]>([
         ['/etc/ssh/sshd_config.d', ['20-second.conf', 'readme.txt', '10-first.conf', 'extra.cfg']],
     ]);
 
@@ -197,26 +199,26 @@ test('parseProcNetTcpPeers reads established peers from /proc/net/tcp{,6}', () =
 });
 
 test('formatHostKeyFingerprint computes exact OpenSSH SHA256 fingerprint', () => {
-    const cryptoHelpers = {
+    const cryptoHelpers: CryptoHelpers = {
         base64Decode: b64 => Uint8Array.from(Buffer.from(b64, 'base64')),
-        sha256Hex: bytes => crypto.createHash('sha256').update(bytes).digest('hex'),
+        sha256Hex: bytes => createHash('sha256').update(bytes).digest('hex'),
         base64Encode: bytes => Buffer.from(bytes).toString('base64'),
     };
 
-    const keyBytes = crypto.randomBytes(51);
+    const keyBytes = randomBytes(51);
     const pubLine = `ssh-ed25519 ${keyBytes.toString('base64')} test@host\n`;
-    const expectedHash = crypto.createHash('sha256').update(keyBytes).digest('base64').replace(/=+$/, '');
+    const expectedHash = createHash('sha256').update(keyBytes).digest('base64').replace(/=+$/, '');
     assert.equal(formatHostKeyFingerprint(pubLine, cryptoHelpers), `SHA256:${expectedHash} (ED25519)`);
 
     // Cross-check against real ssh-keygen binary when present
     if (spawnSync('ssh-keygen', ['-V'], {stdio: 'ignore'}).status === 0) {
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-qt-test-'));
+        const tmpDir = mkdtempSync(join(tmpdir(), 'ssh-qt-test-'));
         try {
-            const keyPath = path.join(tmpDir, 'id_ed25519');
+            const keyPath = join(tmpDir, 'id_ed25519');
             const gen = spawnSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-q', '-f', keyPath]);
             assert.equal(gen.status, 0);
 
-            const pubContent = fs.readFileSync(`${keyPath}.pub`, 'utf8');
+            const pubContent = readFileSync(`${keyPath}.pub`, 'utf8');
             const lf = spawnSync('ssh-keygen', ['-lf', `${keyPath}.pub`], {encoding: 'utf8'});
             assert.equal(lf.status, 0);
             const parts = lf.stdout.trim().split(/\s+/);
@@ -224,7 +226,7 @@ test('formatHostKeyFingerprint computes exact OpenSSH SHA256 fingerprint', () =>
 
             assert.equal(formatHostKeyFingerprint(pubContent, cryptoHelpers), expectedFromCli);
         } finally {
-            fs.rmSync(tmpDir, {recursive: true, force: true});
+            rmSync(tmpDir, {recursive: true, force: true});
         }
     }
 });
@@ -257,15 +259,15 @@ test('buildConnectionCommands, summarizePeers, and isAuthCancelledError work as 
 });
 
 test('pickVariantDict unpacks only the requested properties', () => {
-    const entries = {
+    const entries: Record<string, unknown> = {
         ActiveState: 'active',
         Id: 'ssh.service',
         // systemd reports "infinity" as UINT64_MAX; unpacking it is what made GJS warn on every poll
         JobTimeoutUSec: 18446744073709551615n,
     };
-    const unpacked = [];
+    const unpacked: string[] = [];
     const dict = {
-        lookup_value(name, type) {
+        lookup_value(name: string, type: null) {
             assert.equal(type, null);
             if (!(name in entries))
                 return null;
@@ -298,7 +300,7 @@ test('parseProcNetRouteDefaults orders by metric and skips non-default or down r
 });
 
 test('prioritizeAddresses puts default-route interfaces first and flags them', () => {
-    const addresses = [
+    const addresses: Address[] = [
         {iface: 'enp0s3', kind: 'LAN', ip: '10.0.2.15', family: 'inet'},
         {iface: 'wlp2s0', kind: 'Wi-Fi', ip: '192.168.1.50', family: 'inet'},
         {iface: 'wlp2s0', kind: 'Wi-Fi', ip: '2001:db8::50', family: 'inet6'},
@@ -360,7 +362,7 @@ test('buildConnectionCommands lists default route, Tailscale and mDNS first', ()
 });
 
 test('splitOverflow folds only when at least two rows would be hidden', () => {
-    const rows = n => Array.from({length: n}, (_, i) => i);
+    const rows = (n: number): number[] => Array.from({length: n}, (_, i) => i);
     assert.deepEqual(splitOverflow(rows(0), 3), {visible: [], hidden: []});
     assert.deepEqual(splitOverflow(rows(3), 3), {visible: [0, 1, 2], hidden: []});
     assert.deepEqual(splitOverflow(rows(4), 3), {visible: [0, 1, 2, 3], hidden: []});

@@ -3,13 +3,13 @@ import Adw from 'gi://Adw';
 
 import {ExtensionPreferences, gettext as _} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
-function bindSwitch(settings, key, title, subtitle) {
+function bindSwitch(settings: Gio.Settings, key: string, title: string, subtitle: string): Adw.SwitchRow {
     const row = new Adw.SwitchRow({title, subtitle});
     settings.bind(key, row, 'active', Gio.SettingsBindFlags.DEFAULT);
     return row;
 }
 
-function bindSpin(settings, key, title, subtitle, min, max, step = 1) {
+function bindSpin(settings: Gio.Settings, key: string, title: string, subtitle: string, min: number, max: number, step = 1): Adw.SpinRow {
     const row = Adw.SpinRow.new_with_range(min, max, step);
     row.title = title;
     row.subtitle = subtitle;
@@ -18,10 +18,11 @@ function bindSpin(settings, key, title, subtitle, min, max, step = 1) {
 }
 
 export default class SshQuickTogglePreferences extends ExtensionPreferences {
-    fillPreferencesWindow(window) {
+    override async fillPreferencesWindow(window: Adw.PreferencesWindow): Promise<void> {
         const settings = this.getSettings();
         // Keep Gio.Settings alive as long as the preferences window stays open.
-        window._settings = settings;
+        const holder = window as unknown as {_settings: Gio.Settings};
+        holder._settings = settings;
 
         const page = new Adw.PreferencesPage({
             title: _('General'),

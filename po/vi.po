@@ -15,47 +15,47 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH"
 msgstr "SSH"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Off"
 msgstr "Đang tắt"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH Server"
 msgstr "Máy chủ SSH"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Allow remote connections via SSH"
 msgstr "Cho phép máy khác kết nối qua SSH"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "mDNS (local network)"
 msgstr "mDNS (cùng mạng LAN)"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Starting…"
 msgstr "Đang bật…"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Stopping…"
 msgstr "Đang tắt…"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH Quick Toggle"
 msgstr "SSH Quick Toggle"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Failed to change SSH server state."
 msgstr "Không đổi được trạng thái máy chủ SSH."
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH server enabled"
 msgstr "SSH đã bật"
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid ""
 "%s\n"
@@ -64,166 +64,166 @@ msgstr ""
 "%s\n"
 "Mật khẩu: mật khẩu đăng nhập của %s"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "No network IP address detected yet."
 msgstr "Chưa có địa chỉ IP — kiểm tra kết nối mạng."
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Not installed"
 msgstr "Chưa cài SSH"
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "%d active session"
 msgid_plural "%d active sessions"
 msgstr[0] "%d phiên đang kết nối"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "No network IP"
 msgstr "Chưa có IP"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "OpenSSH server is not installed."
 msgstr "Máy chủ OpenSSH chưa được cài đặt."
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Install openssh-server (Ubuntu/Debian/Fedora) or openssh (Arch)."
 msgstr "Cài gói openssh-server (Ubuntu/Debian/Fedora) hoặc openssh (Arch)."
 
-#: src/extension.js
+#: src/extension.ts
 msgid "SSH server is currently off."
 msgstr "SSH đang tắt (mặc định, để an toàn)."
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Turn on to accept incoming SSH connections."
 msgstr "Bật lên để máy khác kết nối vào qua SSH."
 
-#: src/extension.js
+#: src/extension.ts
 msgid "No network IP address — check your connection."
 msgstr "Chưa có địa chỉ IP — kiểm tra kết nối mạng."
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Copied"
 msgstr "Đã copy"
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "Account: %s · Port %d"
 msgstr "Tài khoản: %s · Cổng %d"
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "Account: %s"
 msgstr "Tài khoản: %s (dùng mật khẩu đăng nhập)"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Host key (compare on client prompt)"
 msgstr "Host key (đối chiếu khi máy kia hỏi)"
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "%d more address"
 msgid_plural "%d more addresses"
 msgstr[0] "%d địa chỉ khác"
 
-#: src/extension.js
+#: src/extension.ts
 #, javascript-format
 msgid "%d more host"
 msgid_plural "%d more hosts"
 msgstr[0] "%d máy khác"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "No active sessions"
 msgstr "Chưa có phiên nào kết nối"
 
-#: src/extension.js
+#: src/extension.ts
 msgid "Settings…"
 msgstr "Cài đặt…"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "General"
 msgstr "Chung"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Behavior"
 msgstr "Hành vi"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Disconnect active sessions on stop"
 msgstr "Ngắt phiên SSH khi tắt"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Terminate open remote SSH sessions via logind when stopping the server"
 msgstr "Đóng các phiên SSH từ xa đang mở qua logind khi tắt máy chủ SSH"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show top-bar indicator"
 msgstr "Hiện biểu tượng thanh trên"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Display an icon in the system panel while SSH is running"
 msgstr "Hiển thị biểu tượng trên thanh hệ thống khi máy chủ SSH đang bật"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show desktop notifications"
 msgstr "Hiện thông báo desktop"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Notify when enabling SSH or copying connection commands"
 msgstr "Báo khi vừa bật SSH hoặc khi sao chép lệnh kết nối"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Refresh interval (seconds)"
 msgstr "Chu kỳ cập nhật (giây)"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "How often to check network addresses and active sessions while SSH is on"
 msgstr "Tần suất kiểm tra IP và các phiên đang kết nối khi SSH đang bật"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Connection Details"
 msgstr "Chi tiết kết nối"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show host key fingerprint"
 msgstr "Hiện fingerprint host key"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Display the SHA-256 server fingerprint in the Quick Settings menu"
 msgstr "Hiển thị mã SHA-256 của máy chủ SSH trong menu Quick Settings"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show mDNS command"
 msgstr "Hiện lệnh mDNS (.local)"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Include hostname.local when Avahi mDNS is active"
 msgstr "Hiển thị thêm lệnh hostname.local khi Avahi mDNS đang chạy"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Show IPv6 addresses"
 msgstr "Hiện địa chỉ IPv6"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Include global IPv6 addresses alongside IPv4 commands"
 msgstr "Hiển thị thêm địa chỉ IPv6 global bên cạnh các lệnh IPv4"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Overrides"
 msgstr "Ghi đè thủ công"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Leave Port at 0 and Username blank to auto-detect values from the system."
 msgstr "Để cổng bằng 0 và tên người dùng trống để tự động lấy theo hệ thống."
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Port override"
 msgstr "Ghi đè cổng SSH"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Custom TCP port shown in generated ssh commands (0 = auto-detect)"
 msgstr "Cổng TCP hiển thị trong lệnh ssh (0 = tự phát hiện)"
 
-#: src/prefs.js
+#: src/prefs.ts
 msgid "Username override"
 msgstr "Ghi đè tên người dùng"

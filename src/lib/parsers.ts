@@ -17,40 +17,113 @@ const VIRTUAL_IFACE_PREFIXES = [
     'gre',
 ];
 
-const KIND_ORDER = new Map([
-    ['LAN', 0],
-    ['Wi-Fi', 1],
-    ['USB', 2],
-    ['Tailscale', 3],
-    ['ZeroTier', 4],
-    ['VPN', 5],
-]);
+const KIND_ORDER: Record<string, number> = {
+    LAN: 0,
+    'Wi-Fi': 1,
+    USB: 2,
+    Tailscale: 3,
+    ZeroTier: 4,
+    VPN: 5,
+};
 
 const VPN_PREFIXES = ['wg', 'tun', 'tap', 'nordlynx', 'mullvad', 'proton'];
 
-const KEY_TYPE_LABELS = new Map([
-    ['ssh-ed25519', 'ED25519'],
-    ['ssh-ed25519-cert-v01@openssh.com', 'ED25519-CERT'],
-    ['ecdsa-sha2-nistp256', 'ECDSA'],
-    ['ecdsa-sha2-nistp384', 'ECDSA'],
-    ['ecdsa-sha2-nistp521', 'ECDSA'],
-    ['ecdsa-sha2-nistp256-cert-v01@openssh.com', 'ECDSA-CERT'],
-    ['ecdsa-sha2-nistp384-cert-v01@openssh.com', 'ECDSA-CERT'],
-    ['ecdsa-sha2-nistp521-cert-v01@openssh.com', 'ECDSA-CERT'],
-    ['ssh-rsa', 'RSA'],
-    ['rsa-sha2-256', 'RSA'],
-    ['rsa-sha2-512', 'RSA'],
-    ['ssh-rsa-cert-v01@openssh.com', 'RSA-CERT'],
-    ['sk-ssh-ed25519@openssh.com', 'ED25519-SK'],
-    ['sk-ecdsa-sha2-nistp256@openssh.com', 'ECDSA-SK'],
-    ['ssh-dss', 'DSA'],
-]);
+const KEY_TYPE_LABELS: Record<string, string> = {
+    'ssh-ed25519': 'ED25519',
+    'ssh-ed25519-cert-v01@openssh.com': 'ED25519-CERT',
+    'ecdsa-sha2-nistp256': 'ECDSA',
+    'ecdsa-sha2-nistp384': 'ECDSA',
+    'ecdsa-sha2-nistp521': 'ECDSA',
+    'ecdsa-sha2-nistp256-cert-v01@openssh.com': 'ECDSA-CERT',
+    'ecdsa-sha2-nistp384-cert-v01@openssh.com': 'ECDSA-CERT',
+    'ecdsa-sha2-nistp521-cert-v01@openssh.com': 'ECDSA-CERT',
+    'ssh-rsa': 'RSA',
+    'rsa-sha2-256': 'RSA',
+    'rsa-sha2-512': 'RSA',
+    'ssh-rsa-cert-v01@openssh.com': 'RSA-CERT',
+    'sk-ssh-ed25519@openssh.com': 'ED25519-SK',
+    'sk-ecdsa-sha2-nistp256@openssh.com': 'ECDSA-SK',
+    'ssh-dss': 'DSA',
+};
+
+export type AddressFamily = 'inet' | 'inet6';
+
+/** A global address of a physical or routable interface, as shown in the menu. */
+export interface Address {
+    iface: string;
+    kind: string;
+    ip: string;
+    family: AddressFamily;
+    /** Set by prioritizeAddresses() when the interface carries a default route. */
+    defaultRoute?: boolean;
+}
+
+/** An address whose interface carries the default route, moved to the front. */
+export interface PrioritizedAddress extends Address {
+    defaultRoute: boolean;
+}
+
+/** One copyable `ssh` command row. */
+export interface ConnectionCommand {
+    label: string;
+    cmd: string;
+}
+
+export interface BuildCommandsOptions {
+    user: string;
+    host: string;
+    port?: number;
+    addresses?: readonly Address[];
+    mdnsActive?: boolean;
+    showMdns?: boolean;
+    mdnsLabel?: string;
+}
+
+/** One row of the peer list: a peer IP and how many sessions it holds. */
+export interface PeerEntry {
+    ip: string;
+    count: number;
+}
+
+export interface PeerSummary {
+    total: number;
+    uniquePeers: number;
+    entries: PeerEntry[];
+    displayList: string[];
+}
+
+/** Crypto primitives injected so this module stays free of gi:// imports. */
+export interface CryptoHelpers {
+    base64Decode: (text: string) => Uint8Array;
+    sha256Hex: (bytes: Uint8Array) => string;
+    base64Encode: (bytes: Uint8Array) => string;
+}
+
+/** The subset of a GLib.Variant a{sv} dictionary that pickVariantDict() needs. */
+export interface VariantDictLike {
+    lookup_value(name: string, type: null): {recursiveUnpack(): unknown} | null;
+}
+
+/** One entry of `ip -j addr show up`; every field is checked before use. */
+interface IpLink {
+    ifname?: unknown;
+    addr_info?: unknown;
+}
+
+/** One entry of a link's addr_info array; every field is checked before use. */
+interface IpAddrInfo {
+    family?: unknown;
+    scope?: unknown;
+    local?: unknown;
+    deprecated?: unknown;
+    tentative?: unknown;
+}
 
 /**
  * Returns true for loopback and virtual container/tunnel bridge interfaces
  * that are not useful targets for inbound SSH connections.
  */
-export function isVirtualInterface(ifname) {
+export function isVirtualInterface(ifname: string): boolean {
     if (!ifname || ifname === 'lo')
         return true;
     return VIRTUAL_IFACE_PREFIXES.some(prefix => ifname.startsWith(prefix));
@@ -60,7 +133,7 @@ export function isVirtualInterface(ifname) {
  * Classifies a network interface name into a human-friendly category.
  * USB (enx/usb/rndis) is checked before generic predictable Ethernet (en*).
  */
-export function classifyInterface(ifname) {
+export function classifyInterface(ifname: string): string {
     if (ifname.startsWith('tailscale'))
         return 'Tailscale';
     if (ifname.startsWith('zt'))
@@ -79,35 +152,39 @@ export function classifyInterface(ifname) {
 /**
  * Parses JSON output from `ip -j addr show up` and returns sorted global addresses.
  */
-export function parseIpAddresses(jsonText, {includeIpv6 = false} = {}) {
+export function parseIpAddresses(jsonText: string, {includeIpv6 = false}: {includeIpv6?: boolean} = {}): Address[] {
     if (!jsonText || !jsonText.trim())
         return [];
 
-    let links;
+    let parsed: unknown;
     try {
-        links = JSON.parse(jsonText);
+        parsed = JSON.parse(jsonText);
     } catch {
         return [];
     }
-    if (!Array.isArray(links))
+    if (!Array.isArray(parsed))
         return [];
 
-    const seen = new Set();
-    const out = [];
+    const seen = new Set<string>();
+    const out: Address[] = [];
+    const links = parsed as IpLink[];
 
     for (const link of links) {
-        const name = typeof link?.ifname === 'string' ? link.ifname : '';
+        const name = typeof link.ifname === 'string' ? link.ifname : '';
         if (isVirtualInterface(name))
             continue;
         if (!Array.isArray(link.addr_info))
             continue;
 
+        const addrInfos = link.addr_info as IpAddrInfo[];
         const kind = classifyInterface(name);
-        for (const addr of link.addr_info) {
-            const family = addr?.family;
-            if (family !== 'inet' && (!includeIpv6 || family !== 'inet6'))
+        for (const addr of addrInfos) {
+            const family = addr.family;
+            if (family !== 'inet' && family !== 'inet6')
                 continue;
-            if (addr?.scope !== 'global' || typeof addr?.local !== 'string' || !addr.local)
+            if (family === 'inet6' && !includeIpv6)
+                continue;
+            if (addr.scope !== 'global' || typeof addr.local !== 'string' || !addr.local)
                 continue;
             if (addr.deprecated || addr.tentative)
                 continue;
@@ -126,8 +203,8 @@ export function parseIpAddresses(jsonText, {includeIpv6 = false} = {}) {
     }
 
     out.sort((a, b) => {
-        const ka = KIND_ORDER.get(a.kind) ?? 9;
-        const kb = KIND_ORDER.get(b.kind) ?? 9;
+        const ka = KIND_ORDER[a.kind] ?? 9;
+        const kb = KIND_ORDER[b.kind] ?? 9;
         if (ka !== kb)
             return ka - kb;
         if (a.family !== b.family)
@@ -143,7 +220,7 @@ export function parseIpAddresses(jsonText, {includeIpv6 = false} = {}) {
 /**
  * Converts a POSIX filename glob (supporting *, ?, and [...]) into a RegExp.
  */
-export function globToRegExp(glob) {
+export function globToRegExp(glob: string): RegExp {
     let re = '^';
     for (let i = 0; i < glob.length; i++) {
         const ch = glob[i];
@@ -170,8 +247,8 @@ export function globToRegExp(glob) {
     return new RegExp(re);
 }
 
-function normalizePosixPath(p) {
-    const parts = [];
+function normalizePosixPath(p: string): string {
+    const parts: string[] = [];
     for (const seg of p.split('/')) {
         if (!seg || seg === '.')
             continue;
@@ -183,8 +260,8 @@ function normalizePosixPath(p) {
     return `/${parts.join('/')}`;
 }
 
-function stripConfigComment(line) {
-    let quote = null;
+function stripConfigComment(line: string): string {
+    let quote: string | null = null;
     for (let i = 0; i < line.length; i++) {
         const ch = line[i];
         if (quote) {
@@ -199,14 +276,14 @@ function stripConfigComment(line) {
     return line;
 }
 
-function tokenizeConfigLine(rawLine) {
+function tokenizeConfigLine(rawLine: string): string[] {
     const clean = stripConfigComment(rawLine).trim();
     if (!clean)
         return [];
 
-    const tokens = [];
+    const tokens: string[] = [];
     let current = '';
-    let quote = null;
+    let quote: string | null = null;
 
     for (let i = 0; i < clean.length; i++) {
         const ch = clean[i];
@@ -241,13 +318,17 @@ function tokenizeConfigLine(rawLine) {
  * Follows `Include` directives (relative paths resolved under /etc/ssh) and
  * ignores conditional `Match` sections. Falls back to [22] when none found.
  */
-export async function resolveSshdPorts(readFileFn, listDirFn, mainPath = '/etc/ssh/sshd_config') {
-    const ports = [];
-    const seenPorts = new Set();
-    const visited = new Set();
+export async function resolveSshdPorts(
+    readFileFn: (path: string) => Promise<string | null>,
+    listDirFn: (path: string) => Promise<string[]>,
+    mainPath = '/etc/ssh/sshd_config',
+): Promise<number[]> {
+    const ports: number[] = [];
+    const seenPorts = new Set<number>();
+    const visited = new Set<string>();
     const maxDepth = 8;
 
-    async function expandIncludePattern(pattern) {
+    async function expandIncludePattern(pattern: string): Promise<string[]> {
         const abs = pattern.startsWith('/') ? pattern : `/etc/ssh/${pattern}`;
         const slashIdx = abs.lastIndexOf('/');
         const dir = slashIdx > 0 ? abs.slice(0, slashIdx) : '/';
@@ -256,7 +337,7 @@ export async function resolveSshdPorts(readFileFn, listDirFn, mainPath = '/etc/s
         if (!/[*?[]/.test(base))
             return [normalizePosixPath(abs)];
 
-        let entries = [];
+        let entries: string[] = [];
         try {
             entries = await listDirFn(dir);
         } catch {
@@ -273,7 +354,7 @@ export async function resolveSshdPorts(readFileFn, listDirFn, mainPath = '/etc/s
             .map(name => normalizePosixPath(`${dir}/${name}`));
     }
 
-    async function parseFile(filePath, depth) {
+    async function parseFile(filePath: string, depth: number): Promise<void> {
         if (depth > maxDepth)
             return;
         const norm = normalizePosixPath(filePath);
@@ -281,7 +362,7 @@ export async function resolveSshdPorts(readFileFn, listDirFn, mainPath = '/etc/s
             return;
         visited.add(norm);
 
-        let content;
+        let content: string | null;
         try {
             content = await readFileFn(norm);
         } catch {
@@ -322,17 +403,17 @@ export async function resolveSshdPorts(readFileFn, listDirFn, mainPath = '/etc/s
 /**
  * Extracts valid listening TCP ports from systemd Socket `Listen` tuples `a(ss)`.
  */
-export function parseSocketListenPorts(listenEntries) {
+export function parseSocketListenPorts(listenEntries: unknown): number[] {
     if (!Array.isArray(listenEntries))
         return [];
 
-    const seen = new Set();
-    const ports = [];
+    const seen = new Set<number>();
+    const ports: number[] = [];
 
     for (const entry of listenEntries) {
         if (!Array.isArray(entry) || entry.length < 2)
             continue;
-        const [kind, address] = entry;
+        const [kind, address] = entry as unknown[];
         if (kind !== 'Stream' || typeof address !== 'string')
             continue;
 
@@ -355,8 +436,8 @@ export function parseSocketListenPorts(listenEntries) {
 }
 
 // RFC 5952: lowercase, no leading zeros, longest run of two or more zero groups as `::`.
-function formatIpv6(bytes) {
-    const groups = [];
+function formatIpv6(bytes: Uint8Array): string {
+    const groups: number[] = [];
     for (let i = 0; i < 16; i += 2)
         groups.push((bytes[i] << 8) | bytes[i + 1]);
 
@@ -384,11 +465,11 @@ function formatIpv6(bytes) {
 }
 
 // /proc/net/tcp* stores each 32-bit word of an address in little-endian byte order.
-function decodeProcNetAddress(hex) {
+function decodeProcNetAddress(hex: string): string {
     if (!/^[0-9A-Fa-f]{8}$/.test(hex) && !/^[0-9A-Fa-f]{32}$/.test(hex))
         return '';
 
-    const bytes = [];
+    const bytes: number[] = [];
     for (let i = 0; i < hex.length; i += 8) {
         const word = Number.parseInt(hex.slice(i, i + 8), 16);
         bytes.push(word & 0xff, (word >>> 8) & 0xff, (word >>> 16) & 0xff, (word >>> 24) & 0xff);
@@ -401,14 +482,14 @@ function decodeProcNetAddress(hex) {
     if (bytes.slice(0, 10).every(byte => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff)
         return bytes.slice(12).join('.');
 
-    return formatIpv6(bytes);
+    return formatIpv6(Uint8Array.from(bytes));
 }
 
 /**
  * Parses `/proc/net/tcp` or `/proc/net/tcp6` and returns peer IPs of ESTABLISHED
  * sockets whose local port is one of the SSH server ports.
  */
-export function parseProcNetTcpPeers(text, ports) {
+export function parseProcNetTcpPeers(text: string | null, ports: number[] | null): string[] {
     if (!text || !text.trim())
         return [];
 
@@ -420,7 +501,7 @@ export function parseProcNetTcpPeers(text, ports) {
     if (portSet.size === 0)
         portSet.add(22);
 
-    const peers = [];
+    const peers: string[] = [];
     for (const rawLine of text.split(/\r?\n/)) {
         const cols = rawLine.trim().split(/\s+/);
         if (cols.length < 4)
@@ -449,7 +530,7 @@ export function parseProcNetTcpPeers(text, ports) {
 /**
  * Converts a lowercase/uppercase hex digest string into a Uint8Array.
  */
-export function hexToBytes(hex) {
+export function hexToBytes(hex: string): Uint8Array {
     const clean = hex.trim();
     const out = new Uint8Array(clean.length / 2);
     for (let i = 0; i < clean.length; i += 2)
@@ -461,7 +542,7 @@ export function hexToBytes(hex) {
  * Formats an OpenSSH `.pub` file into `SHA256:<base64> (<ALGO>)`,
  * matching `ssh-keygen -lf` without spawning any external process.
  */
-export function formatHostKeyFingerprint(pubContent, {base64Decode, sha256Hex, base64Encode}) {
+export function formatHostKeyFingerprint(pubContent: string | null, {base64Decode, sha256Hex, base64Encode}: CryptoHelpers): string {
     if (!pubContent || typeof pubContent !== 'string')
         return '';
 
@@ -482,7 +563,7 @@ export function formatHostKeyFingerprint(pubContent, {base64Decode, sha256Hex, b
         const hexDigest = sha256Hex(rawBytes);
         const digestBytes = hexToBytes(hexDigest);
         const b64Digest = base64Encode(digestBytes).replace(/=+$/, '');
-        const algoLabel = KEY_TYPE_LABELS.get(keyType) ?? keyType.toUpperCase();
+        const algoLabel = KEY_TYPE_LABELS[keyType] ?? keyType.toUpperCase();
         return `SHA256:${b64Digest} (${algoLabel})`;
     }
 
@@ -494,11 +575,11 @@ export function formatHostKeyFingerprint(pubContent, {base64Decode, sha256Hex, b
  * lowest metric first. A default route has Destination and Mask 00000000 and the
  * RTF_UP flag set.
  */
-export function parseProcNetRouteDefaults(text) {
+export function parseProcNetRouteDefaults(text: string | null): string[] {
     if (!text || !text.trim())
         return [];
 
-    const candidates = [];
+    const candidates: {iface: string; metric: number; index: number}[] = [];
     text.split(/\r?\n/).forEach((rawLine, index) => {
         const cols = rawLine.trim().split(/\s+/);
         if (cols.length < 8)
@@ -514,7 +595,7 @@ export function parseProcNetRouteDefaults(text) {
     });
     candidates.sort((a, b) => a.metric - b.metric || a.index - b.index);
 
-    const out = [];
+    const out: string[] = [];
     for (const {iface} of candidates) {
         if (!out.includes(iface))
             out.push(iface);
@@ -526,8 +607,8 @@ export function parseProcNetRouteDefaults(text) {
  * Moves addresses of interfaces that carry a default route to the front (in route-metric
  * order) and flags them with `defaultRoute: true`. Everything else keeps its order.
  */
-export function prioritizeAddresses(addresses, defaultIfaces = []) {
-    const rankOf = addr => {
+export function prioritizeAddresses(addresses: readonly Address[], defaultIfaces: readonly string[] = []): PrioritizedAddress[] {
+    const rankOf = (addr: Address): number => {
         const i = defaultIfaces.indexOf(addr.iface);
         return i === -1 ? defaultIfaces.length : i;
     };
@@ -541,7 +622,7 @@ export function prioritizeAddresses(addresses, defaultIfaces = []) {
 // likely reaches (the default-route interface), then the one that works from anywhere
 // (Tailscale), then the name that survives DHCP changes (mDNS). The rest keep the
 // interface order from parseIpAddresses.
-function commandRank(addr) {
+function commandRank(addr: Address): number {
     const ipv4 = addr.family !== 'inet6';
     if (addr.defaultRoute && ipv4)
         return 0;
@@ -563,7 +644,7 @@ export function buildConnectionCommands({
     mdnsActive = false,
     showMdns = true,
     mdnsLabel = 'mDNS (local network)',
-}) {
+}: BuildCommandsOptions): ConnectionCommand[] {
     const popt = port && port !== 22 ? `-p ${port} ` : '';
     const ranked = addresses.map(addr => ({
         rank: commandRank(addr),
@@ -601,7 +682,7 @@ export const MAX_VISIBLE_PEERS = 4;
  * Folding a single row would only swap it for an expander row of the same height, so a
  * list that is one row over the limit is shown whole.
  */
-export function splitOverflow(items, maxVisible) {
+export function splitOverflow<T>(items: readonly T[], maxVisible: number): {visible: T[]; hidden: T[]} {
     const limit = Math.max(1, maxVisible);
     if (items.length <= limit + 1)
         return {visible: items.slice(), hidden: []};
@@ -614,8 +695,8 @@ const ipCollator = new Intl.Collator('en', {numeric: true});
  * Groups duplicate peer IPs. `entries` is sorted by address so menu rows do not jump
  * around between refreshes; `displayList` holds the matching row texts.
  */
-export function summarizePeers(peers) {
-    const counts = new Map();
+export function summarizePeers(peers: readonly string[]): PeerSummary {
+    const counts = new Map<string, number>();
     for (const ip of peers)
         counts.set(ip, (counts.get(ip) ?? 0) + 1);
 
@@ -634,10 +715,12 @@ export function summarizePeers(peers) {
 /**
  * Returns true if an error represents a user dismissing or cancelling a Polkit/D-Bus prompt.
  */
-export function isAuthCancelledError(err) {
+export function isAuthCancelledError(err: unknown): boolean {
     if (!err)
         return false;
-    const msg = `${err.name ?? ''} ${err.message ?? err}`;
+    const name = typeof err === 'object' && 'name' in err ? err.name : undefined;
+    const message = typeof err === 'object' && 'message' in err ? err.message : undefined;
+    const msg = `${name ?? ''} ${message ?? err}`;
     return /cancel|dismiss|InteractionWasCancelled|Authorization could not be obtained|interactive authentication/i.test(msg);
 }
 
@@ -646,13 +729,9 @@ export function isAuthCancelledError(err) {
  * Unpacking the whole dictionary would convert every property, including systemd/logind uint64 values
  * such as `JobTimeoutUSec` = UINT64_MAX, to JS numbers, and GJS logs a precision warning for each one
  * on every poll. Missing names are left out of the result.
- *
- * @param {{lookup_value: (name: string, type: null) => ({recursiveUnpack: () => unknown} | null)}} dict
- * @param {string[]} names
- * @returns {Record<string, unknown>}
  */
-export function pickVariantDict(dict, names) {
-    const out = {};
+export function pickVariantDict(dict: VariantDictLike, names: readonly string[]): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
     for (const name of names) {
         const value = dict.lookup_value(name, null);
         if (value !== null)

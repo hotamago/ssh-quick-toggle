@@ -8,6 +8,7 @@ import Pango from 'gi://Pango';
 import {Extension, gettext as _, ngettext} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import {PopupAnimation} from 'resource:///org/gnome/shell/ui/boxpointer.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
 import {
@@ -16,9 +17,9 @@ import {
     isAuthCancelledError,
     splitOverflow,
     summarizePeers,
-} from './lib/parsers.js';
-import {AddressReader, collectSshStatus} from './lib/system.js';
-import {SystemdSshController} from './lib/systemd.js';
+} from './lib/parsers.ts';
+import {AddressReader, collectSshStatus, errorMessage, isCancelledError, type SshStatus} from './lib/system.ts';
+import {SystemdSshController} from './lib/systemd.ts';
 
 const SETTING_REFRESH_KEYS = [
     'show-fingerprint',
@@ -28,16 +29,27 @@ const SETTING_REFRESH_KEYS = [
     'username-override',
 ];
 
-function createVerticalBox() {
+// @girs/gnome-shell 50 does not export PopupBaseMenuItem even though GJS exposes it.
+const popupMenuModule = PopupMenu as unknown as {
+    PopupBaseMenuItem: new () => PopupMenu.PopupMenuItem;
+};
+const PopupBaseMenuItem = popupMenuModule.PopupBaseMenuItem;
+
+interface CopyItemOptions {
+    fingerprint?: boolean;
+    onCopy?: ((text: string) => void) | null;
+}
+
+function createVerticalBox(): St.BoxLayout {
     const box = new St.BoxLayout({x_expand: true});
     if ('orientation' in box)
         box.orientation = Clutter.Orientation.VERTICAL;
-    else
-        box.vertical = true;
+    else // GNOME 46-47: St.BoxLayout has `vertical` instead; the GNOME 50 typings no longer declare it.
+        (box as unknown as {vertical: boolean}).vertical = true;
     return box;
 }
 
-function infoItem(text, styleClass = null) {
+function infoItem(text: string, styleClass: string | null = null): PopupMenu.PopupMenuItem {
     const item = new PopupMenu.PopupMenuItem(text, {reactive: false, can_focus: false});
     if (styleClass)
         item.label.add_style_class_name(styleClass);
@@ -45,14 +57,18 @@ function infoItem(text, styleClass = null) {
 }
 
 // One connected host per row, packed tighter than regular items so a long list stays short.
-function peerItem(text) {
+function peerItem(text: string): PopupMenu.PopupMenuItem {
     const item = infoItem(text, 'ssh-quick-toggle-peer');
     item.add_style_class_name('ssh-quick-toggle-peer-row');
     return item;
 }
 
-function copyItem(text, caption, {fingerprint = false, onCopy = null} = {}) {
-    const item = new PopupMenu.PopupBaseMenuItem();
+function copyItem(
+    text: string,
+    caption: string,
+    {fingerprint = false, onCopy = null}: CopyItemOptions = {},
+): PopupMenu.PopupMenuBase.MenuItemType {
+    const item = new PopupBaseMenuItem();
     const box = createVerticalBox();
 
     box.add_child(new St.Label({
@@ -80,10 +96,16 @@ function copyItem(text, caption, {fingerprint = false, onCopy = null} = {}) {
     return item;
 }
 
-const SshToggle = GObject.registerClass(
 class SshToggle extends QuickMenuToggle {
-    _init(owner, gicon) {
-        super._init({
+    static {
+        GObject.registerClass({GTypeName: 'SshQuickToggleToggle'}, this);
+    }
+
+    private readonly _owner: SshIndicator;
+    readonly section: PopupMenu.PopupMenuSection;
+
+    constructor(owner: SshIndicator, gicon: Gio.Icon) {
+        super({
             title: _('SSH'),
             subtitle: _('Off'),
             gicon,
@@ -95,12 +117,40 @@ class SshToggle extends QuickMenuToggle {
         this.menu.addMenuItem(this.section);
         this.connect('clicked', () => this._owner.onToggleClicked());
     }
-});
+}
 
-const SshIndicator = GObject.registerClass(
 class SshIndicator extends SystemIndicator {
-    _init(ext) {
-        super._init();
+    static {
+        GObject.registerClass({GTypeName: 'SshQuickToggleIndicator'}, this);
+    }
+
+    private readonly _ext: SshQuickToggleExtension;
+    private readonly _settings: Gio.Settings;
+    private readonly _cancellable: Gio.Cancellable;
+    private readonly _indicator: St.Icon;
+    private readonly _toggle: SshToggle;
+    private _state: SshStatus | null = null;
+    private _stateKey = '';
+    private _busy = false;
+    private _refreshing = false;
+    private _refreshQueued = false;
+    private _destroyed = false;
+    private _pollTimer = 0;
+    private _settingsSignalIds: number[] = [];
+    private readonly _systemd: SystemdSshController;
+    private readonly _addressReader: AddressReader;
+
+    // Folded groups ("N more addresses") the user has opened, by key, so a menu
+    // rebuild while the menu is up keeps them open. Cleared once the menu has
+    // closed, so the menu always opens compact.
+    private _expanded = new Set<string>();
+    private readonly _expanders = new Map<string, PopupMenu.PopupSubMenuMenuItem>();
+
+    private readonly _networkMonitor: Gio.NetworkMonitor;
+    private _networkChangedId = 0;
+
+    constructor(ext: SshQuickToggleExtension) {
+        super();
         this._ext = ext;
         this._settings = ext.getSettings();
         this._cancellable = new Gio.Cancellable();
@@ -113,23 +163,8 @@ class SshIndicator extends SystemIndicator {
         this._toggle = new SshToggle(this, gicon);
         this.quickSettingsItems.push(this._toggle);
 
-        this._state = null;
-        this._stateKey = '';
-        this._busy = false;
-        this._refreshing = false;
-        this._refreshQueued = false;
-        this._destroyed = false;
-        this._pollTimer = 0;
-        this._settingsSignalIds = [];
-
         this._systemd = new SystemdSshController(() => this.refresh());
         this._addressReader = new AddressReader();
-
-        // Folded groups ("N more addresses") the user has opened, by key, so a menu
-        // rebuild while the menu is up keeps them open. Cleared once the menu has
-        // closed, so the menu always opens compact.
-        this._expanded = new Set();
-        this._expanders = new Map();
 
         this._toggle.menu.connect('open-state-changed', (_menu, open) => {
             if (open) {
@@ -140,7 +175,7 @@ class SshIndicator extends SystemIndicator {
         this._toggle.menu.connect('menu-closed', () => {
             this._expanded.clear();
             for (const expander of this._expanders.values())
-                expander.menu.close(false);
+                expander.menu.close(PopupAnimation.NONE);
         });
 
         this._networkMonitor = Gio.NetworkMonitor.get_default();
@@ -172,9 +207,9 @@ class SshIndicator extends SystemIndicator {
         this.connect('destroy', () => this._onDestroy());
 
         this._systemd.init(this._cancellable)
-            .catch(e => {
-                if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                    console.warn(`[ssh-quick-toggle] init: ${e.message}`);
+            .catch((e: unknown) => {
+                if (!isCancelledError(e))
+                    console.warn(`[ssh-quick-toggle] init: ${errorMessage(e)}`);
             })
             .finally(() => {
                 if (!this._destroyed)
@@ -182,7 +217,7 @@ class SshIndicator extends SystemIndicator {
             });
     }
 
-    _onDestroy() {
+    private _onDestroy(): void {
         this._destroyed = true;
         this._cancellable.cancel();
         this._setPollingEnabled(false);
@@ -196,7 +231,7 @@ class SshIndicator extends SystemIndicator {
         this._systemd.destroy();
     }
 
-    _setPollingEnabled(enabled, reset = false) {
+    private _setPollingEnabled(enabled: boolean, reset = false): void {
         if ((!enabled || reset) && this._pollTimer) {
             GLib.source_remove(this._pollTimer);
             this._pollTimer = 0;
@@ -210,17 +245,17 @@ class SshIndicator extends SystemIndicator {
         }
     }
 
-    _syncIndicatorVisibility() {
+    private _syncIndicatorVisibility(): void {
         const showIcon = this._settings.get_boolean('show-panel-indicator');
         this._indicator.visible = Boolean(this._state?.active) && showIcon;
     }
 
-    _notify(title, body) {
+    private _notify(title: string, body: string): void {
         if (this._settings.get_boolean('show-notifications'))
             Main.notify(title, body);
     }
 
-    async refresh() {
+    async refresh(): Promise<void> {
         if (this._destroyed)
             return;
         if (this._refreshing) {
@@ -240,8 +275,8 @@ class SshIndicator extends SystemIndicator {
             if (!this._destroyed)
                 this._apply(st);
         } catch (e) {
-            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                console.warn(`[ssh-quick-toggle] refresh: ${e.message}`);
+            if (!isCancelledError(e))
+                console.warn(`[ssh-quick-toggle] refresh: ${errorMessage(e)}`);
         } finally {
             this._refreshing = false;
             if (this._refreshQueued && !this._destroyed) {
@@ -251,11 +286,11 @@ class SshIndicator extends SystemIndicator {
         }
     }
 
-    async onToggleClicked() {
+    async onToggleClicked(): Promise<void> {
         if (this._busy || this._destroyed)
             return;
         if (this._state && !this._state.installed) {
-            this._toggle.menu.open(true);
+            this._toggle.menu.open(PopupAnimation.SLIDE);
             return;
         }
 
@@ -271,10 +306,10 @@ class SshIndicator extends SystemIndicator {
                 await this._systemd.stop({disconnectSessions}, this._cancellable);
             }
         } catch (e) {
-            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED) && !isAuthCancelledError(e)) {
+            if (!isCancelledError(e) && !isAuthCancelledError(e)) {
                 Main.notifyError(
                     _('SSH Quick Toggle'),
-                    e.message || _('Failed to change SSH server state.'),
+                    errorMessage(e) || _('Failed to change SSH server state.'),
                 );
             }
         }
@@ -296,7 +331,7 @@ class SshIndicator extends SystemIndicator {
         }
     }
 
-    _apply(st) {
+    private _apply(st: SshStatus): void {
         // While SSH is off nothing reads addresses; drop the cache so the first
         // status after SSH starts shows fresh ones.
         if (!st.active)
@@ -333,14 +368,14 @@ class SshIndicator extends SystemIndicator {
         // Clear active hover state before removing children to avoid "already disposed" warnings.
         const folded = [...this._expanders.values()].flatMap(e => e.menu._getMenuItems());
         for (const item of [...sec._getMenuItems(), ...folded]) {
-            if (item.active)
+            if ('active' in item && item.active)
                 item.active = false;
         }
         // Close open expanders first: the toggle menu keeps a reference to its open
         // submenu and would later try to close it after it has been destroyed.
         const reopen = new Set(this._expanded);
         for (const expander of this._expanders.values())
-            expander.menu.close(false);
+            expander.menu.close(PopupAnimation.NONE);
         this._expanders.clear();
         this._expanded = reopen;
         sec.removeAll();
@@ -355,7 +390,7 @@ class SshIndicator extends SystemIndicator {
             if (st.commands.length === 0)
                 sec.addMenuItem(infoItem(_('No network IP address — check your connection.')));
 
-            const onCopy = text => this._notify(_('Copied'), text);
+            const onCopy = (text: string): void => this._notify(_('Copied'), text);
             const commands = splitOverflow(st.commands, MAX_VISIBLE_COMMANDS);
             for (const c of commands.visible)
                 sec.addMenuItem(copyItem(c.cmd, c.label, {onCopy}));
@@ -409,12 +444,12 @@ class SshIndicator extends SystemIndicator {
 
         for (const [key, expander] of this._expanders) {
             if (this._expanded.has(key))
-                expander.menu.open(false);
+                expander.menu.open(PopupAnimation.NONE);
         }
     }
 
     // Folds rows past the visible limit behind a "N more …" row that expands in place.
-    _addExpander(section, key, title, items) {
+    private _addExpander(section: PopupMenu.PopupMenuSection, key: string, title: string, items: PopupMenu.PopupMenuBase.MenuItemType[]): void {
         if (items.length === 0)
             return;
         const expander = new PopupMenu.PopupSubMenuMenuItem(title);
@@ -429,17 +464,19 @@ class SshIndicator extends SystemIndicator {
         section.addMenuItem(expander);
         this._expanders.set(key, expander);
     }
-});
+}
 
 export default class SshQuickToggleExtension extends Extension {
-    enable() {
+    private _indicator: SshIndicator | null = null;
+
+    override enable(): void {
         this._indicator = new SshIndicator(this);
-        Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
+        Main.panel.statusArea.quickSettings!.addExternalIndicator(this._indicator);
     }
 
-    disable() {
-        this._indicator.quickSettingsItems.forEach(item => item.destroy());
-        this._indicator.destroy();
+    override disable(): void {
+        this._indicator!.quickSettingsItems.forEach(item => item.destroy());
+        this._indicator!.destroy();
         this._indicator = null;
     }
 }

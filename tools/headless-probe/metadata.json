@@ -1,0 +1,6 @@
+{
+  "uuid": "sqt-probe@hotamago.github.io",
+  "name": "SSH Quick Toggle headless probe",
+  "description": "Test-only: inspects SSH Quick Toggle inside a private headless GNOME Shell",
+  "shell-version": ["50", "51"]
+}
