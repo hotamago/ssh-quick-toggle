@@ -3,8 +3,10 @@ import GLib from 'gi://GLib';
 
 import {
     buildConnectionCommands,
+    comparePeerAddresses,
     formatHostKeyFingerprint,
     parseIpAddresses,
+    parseProcNetIpv6RouteDefaults,
     parseProcNetRouteDefaults,
     parseProcNetTcpPeers,
     prioritizeAddresses,
@@ -32,6 +34,8 @@ interface CommandResult {
 /** Current SSH server state as shown in the menu. */
 export interface SshStatus {
     installed: boolean;
+    /** False when org.freedesktop.systemd1 is not on the bus at all. */
+    systemdAvailable: boolean;
     active: boolean;
     user: string;
     host: string;
@@ -42,6 +46,8 @@ export interface SshStatus {
     fingerprint: string;
     peers: string[];
     mdnsActive: boolean;
+    /** True when the `ip` tool is not installed, so an empty address list is not a network problem. */
+    ipMissing: boolean;
 }
 
 /**
@@ -83,7 +89,20 @@ function runCommand(argv: string[], cancellable: Gio.Cancellable | null = null):
             return;
         }
 
+        let cancelId = 0;
+        if (cancellable) {
+            cancelId = cancellable.connect(() => {
+                // Cancelling communicate_utf8_async does not kill the child; force it so
+                // teardown never leaves an `ip` process behind.
+                proc.force_exit();
+            });
+        }
+
         proc.communicate_utf8_async(null, cancellable, (_p, res) => {
+            if (cancelId && cancellable) {
+                cancellable.disconnect(cancelId);
+                cancelId = 0;
+            }
             try {
                 const [, stdout, stderr] = proc.communicate_utf8_finish(res);
                 resolve({
@@ -175,14 +194,26 @@ export async function readSshPorts(socketPorts: number[], portOverride: number, 
     );
 }
 
+/** Result of one address read: the addresses plus whether the `ip` tool is missing. */
+export interface AddressReadResult {
+    addresses: PrioritizedAddress[];
+    ipMissing: boolean;
+}
+
+interface InflightAddressRead {
+    promise: Promise<AddressReadResult>;
+    generation: number;
+    includeIpv6: boolean;
+}
+
 /**
  * Caches the address list so `ip -j addr show up` runs only after invalidate() or an
  * IPv6 toggle change, never on every status poll.
  */
 export class AddressReader {
-    private _cache: PrioritizedAddress[] | null = null;
+    private _cache: AddressReadResult | null = null;
     private _includeIpv6 = false;
-    private _inflight: Promise<PrioritizedAddress[]> | null = null;
+    private _inflight: InflightAddressRead | null = null;
     private _generation = 0;
 
     invalidate(): void {
@@ -190,46 +221,181 @@ export class AddressReader {
         this._generation++;
     }
 
-    async read(includeIpv6: boolean, cancellable: Gio.Cancellable | null = null): Promise<PrioritizedAddress[]> {
-        if (this._cache && this._includeIpv6 === includeIpv6)
-            return this._cache;
-        if (this._inflight)
-            return this._inflight;
+    async read(includeIpv6: boolean, cancellable: Gio.Cancellable | null = null): Promise<AddressReadResult> {
+        for (;;) {
+            if (this._cache && this._includeIpv6 === includeIpv6)
+                return this._cache;
 
-        const generation = this._generation;
-        this._inflight = this._read(includeIpv6, cancellable, generation);
-        try {
-            return await this._inflight;
-        } finally {
-            this._inflight = null;
+            const inflight = this._inflight;
+            if (inflight) {
+                if (inflight.generation === this._generation && inflight.includeIpv6 === includeIpv6) {
+                    const result = await inflight.promise;
+                    // An invalidate() while waiting makes the result stale; read again.
+                    if (inflight.generation === this._generation)
+                        return result;
+                    continue;
+                }
+                // The in-flight read predates the last invalidate() or used another IPv6 setting:
+                // wait for it to end (never spawn two `ip` processes at once), then read fresh.
+                try {
+                    await inflight.promise;
+                } catch {
+                    // The stale read failed or was cancelled; the fresh read below reports its own result.
+                }
+                continue;
+            }
+
+            const generation = this._generation;
+            const promise = this._read(includeIpv6, cancellable, generation);
+            this._inflight = {promise, generation, includeIpv6};
+            try {
+                return await promise;
+            } finally {
+                if (this._inflight?.promise === promise)
+                    this._inflight = null;
+            }
         }
     }
 
-    private async _read(includeIpv6: boolean, cancellable: Gio.Cancellable | null, generation: number): Promise<PrioritizedAddress[]> {
+    private async _read(includeIpv6: boolean, cancellable: Gio.Cancellable | null, generation: number): Promise<AddressReadResult> {
         const ipBin = findTool('ip');
         if (!ipBin)
-            return [];
+            return {addresses: [], ipMissing: true};
         try {
-            const [res, routeText] = await Promise.all([
+            const [res, routeText, route6Text] = await Promise.all([
                 runCommand([ipBin, '-j', 'addr', 'show', 'up'], cancellable),
                 readFileText('/proc/net/route', cancellable),
+                readFileText('/proc/net/ipv6_route', cancellable),
             ]);
             if (!res.ok)
-                return [];
-            const addresses = prioritizeAddresses(
-                parseIpAddresses(res.stdout, {includeIpv6}),
-                parseProcNetRouteDefaults(routeText),
-            );
+                return {addresses: [], ipMissing: false};
+            const defaultIfaces = [
+                ...new Set([
+                    ...parseProcNetRouteDefaults(routeText),
+                    ...parseProcNetIpv6RouteDefaults(route6Text),
+                ]),
+            ];
+            const result: AddressReadResult = {
+                addresses: prioritizeAddresses(
+                    parseIpAddresses(res.stdout, {includeIpv6}),
+                    defaultIfaces,
+                ),
+                ipMissing: false,
+            };
             if (generation === this._generation) {
-                this._cache = addresses;
+                this._cache = result;
                 this._includeIpv6 = includeIpv6;
             }
-            return addresses;
+            return result;
         } catch (e) {
             if (isCancelledError(e))
                 throw e;
-            return [];
+            return {addresses: [], ipMissing: false};
         }
+    }
+}
+
+const SSHD_CONFIG_PATH = '/etc/ssh/sshd_config';
+const SSHD_CONFIG_DIR = '/etc/ssh/sshd_config.d';
+const SSH_DIR = '/etc/ssh';
+
+/**
+ * Caches the resolved sshd ports and the host key fingerprint. File monitors on the files
+ * they come from invalidate them; the monitors exist only while SSH is active.
+ */
+export class SshDataCache {
+    private _ports: number[] | null = null;
+    private _portsKey = '';
+    private _fingerprint: string | null = null;
+    private _monitors: Gio.FileMonitor[] = [];
+    private _monitorIds: number[] = [];
+    private _monitorsOn = false;
+
+    async getPorts(socketPorts: number[], portOverride: number, cancellable: Gio.Cancellable | null = null): Promise<number[]> {
+        const key = `${portOverride}|${socketPorts.join(',')}`;
+        if (this._ports && this._portsKey === key)
+            return this._ports;
+        const ports = await readSshPorts(socketPorts, portOverride, cancellable);
+        this._ports = ports;
+        this._portsKey = key;
+        return ports;
+    }
+
+    async getFingerprint(cancellable: Gio.Cancellable | null = null): Promise<string> {
+        if (this._fingerprint !== null)
+            return this._fingerprint;
+        const fingerprint = await readHostKeyFingerprint(cancellable);
+        this._fingerprint = fingerprint;
+        return fingerprint;
+    }
+
+    invalidatePorts(): void {
+        this._ports = null;
+        this._portsKey = '';
+    }
+
+    invalidateFingerprint(): void {
+        this._fingerprint = null;
+    }
+
+    setMonitorsEnabled(enabled: boolean): void {
+        if (enabled)
+            this._createMonitors();
+        else
+            this._destroyMonitors();
+    }
+
+    destroy(): void {
+        this._destroyMonitors();
+    }
+
+    private _createMonitors(): void {
+        // Tried once per activation, so a monitor that fails is not retried (and logged) on every refresh.
+        if (this._monitorsOn)
+            return;
+        this._monitorsOn = true;
+
+        this._watch(
+            () => Gio.File.new_for_path(SSHD_CONFIG_PATH).monitor_file(Gio.FileMonitorFlags.NONE, null),
+            () => this.invalidatePorts(),
+        );
+        this._watch(
+            () => Gio.File.new_for_path(SSHD_CONFIG_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, null),
+            () => this.invalidatePorts(),
+        );
+        this._watch(
+            () => Gio.File.new_for_path(SSH_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, null),
+            (_monitor, file) => {
+                const name = file.get_basename() ?? '';
+                if (name.startsWith('ssh_host_'))
+                    this.invalidateFingerprint();
+            },
+        );
+    }
+
+    // A monitor that cannot be created (no inotify watches left, an unusual /etc layout) only costs freshness:
+    // the cached value then lives until the next unit state or setting change.
+    private _watch(create: () => Gio.FileMonitor, onChange: (monitor: Gio.FileMonitor, file: Gio.File) => void): void {
+        try {
+            const monitor = create();
+            this._monitorIds.push(monitor.connect('changed', onChange));
+            this._monitors.push(monitor);
+        } catch (e) {
+            console.warn(`[ssh-quick-toggle] file monitor: ${errorMessage(e)}`);
+        }
+    }
+
+    private _destroyMonitors(): void {
+        for (let i = 0; i < this._monitors.length; i++) {
+            const monitor = this._monitors[i];
+            const id = this._monitorIds[i];
+            if (id)
+                monitor.disconnect(id);
+            monitor.cancel();
+        }
+        this._monitors = [];
+        this._monitorIds = [];
+        this._monitorsOn = false;
     }
 }
 
@@ -258,10 +424,11 @@ export async function readActivePeers(ports: number[], cancellable: Gio.Cancella
             readFileText('/proc/net/tcp', cancellable),
             readFileText('/proc/net/tcp6', cancellable),
         ]);
+        // Sorted so the menu change key stays stable when the kernel reorders its hash table.
         return [
             ...parseProcNetTcpPeers(tcp, ports),
             ...parseProcNetTcpPeers(tcp6, ports),
-        ];
+        ].sort(comparePeerAddresses);
     } catch (e) {
         if (isCancelledError(e))
             throw e;
@@ -277,6 +444,7 @@ export async function collectSshStatus(
     settings: Gio.Settings,
     mdnsLabel: string,
     addressReader: AddressReader,
+    cache: SshDataCache,
     cancellable: Gio.Cancellable | null = null,
 ): Promise<SshStatus> {
     const unitState: SystemdUnitState = await systemd.getState(cancellable);
@@ -287,6 +455,7 @@ export async function collectSshStatus(
     if (!unitState.installed || !unitState.active) {
         return {
             installed: unitState.installed,
+            systemdAvailable: unitState.systemdAvailable,
             active: false,
             user,
             host,
@@ -297,6 +466,7 @@ export async function collectSshStatus(
             fingerprint: '',
             peers: [],
             mdnsActive: unitState.mdnsActive,
+            ipMissing: false,
         };
     }
 
@@ -305,12 +475,12 @@ export async function collectSshStatus(
     const showMdns = settings.get_boolean('show-mdns');
     const showIpv6 = settings.get_boolean('show-ipv6');
 
-    const ports = await readSshPorts(unitState.socketPorts, portOverride, cancellable);
+    const ports = await cache.getPorts(unitState.socketPorts, portOverride, cancellable);
     const primaryPort = ports[0] ?? 22;
 
-    const [addresses, fingerprint, peers] = await Promise.all([
+    const [addressResult, fingerprint, peers] = await Promise.all([
         addressReader.read(showIpv6, cancellable),
-        showFingerprint ? readHostKeyFingerprint(cancellable) : Promise.resolve(''),
+        showFingerprint ? cache.getFingerprint(cancellable) : Promise.resolve(''),
         readActivePeers(ports, cancellable),
     ]);
 
@@ -318,7 +488,7 @@ export async function collectSshStatus(
         user,
         host,
         port: primaryPort,
-        addresses,
+        addresses: addressResult.addresses,
         mdnsActive: unitState.mdnsActive,
         showMdns,
         mdnsLabel,
@@ -326,15 +496,17 @@ export async function collectSshStatus(
 
     return {
         installed: true,
+        systemdAvailable: unitState.systemdAvailable,
         active: true,
         user,
         host,
         port: primaryPort,
         ports,
-        addresses,
+        addresses: addressResult.addresses,
         commands,
         fingerprint,
         peers,
         mdnsActive: unitState.mdnsActive,
+        ipMissing: addressResult.ipMissing,
     };
 }

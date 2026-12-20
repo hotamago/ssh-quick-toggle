@@ -227,3 +227,15 @@ msgstr "Cổng TCP hiển thị trong lệnh ssh (0 = tự phát hiện)"
 #: src/prefs.ts
 msgid "Username override"
 msgstr "Ghi đè tên người dùng"
+
+#: src/extension.ts
+msgid "systemd unavailable"
+msgstr "Không có systemd"
+
+#: src/extension.ts
+msgid "systemd is not available on this system."
+msgstr "Hệ thống này không có systemd."
+
+#: src/extension.ts
+msgid "The ip tool is missing — install iproute2 to detect network addresses."
+msgstr "Thiếu công cụ ip — cài iproute2 để dò địa chỉ mạng."

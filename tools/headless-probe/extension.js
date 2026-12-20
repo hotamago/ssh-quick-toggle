@@ -20,6 +20,11 @@ function texts(actor, out = []) {
 
 export default class Probe extends Extension {
     enable() {
+        // Disabling SSH Quick Toggle makes the shell disable and re-enable every extension enabled after it, this
+        // probe included. The shell keeps this object, so one run survives that and no second run starts.
+        if (this._started)
+            return;
+        this._started = true;
         (async () => {
             const lines = [];
             const check = (name, ok, detail = '') => lines.push(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` ${detail}` : ''}`);
@@ -34,20 +39,21 @@ export default class Probe extends Extension {
                 const active = Boolean(ind?._state?.active);
                 check('state collected', ind?._state !== undefined && ind?._state !== null, `active=${active}`);
                 check('toggle mirrors state', toggle?.checked === active, `checked=${toggle?.checked}`);
-                lines.push(`info poll-at-start ${JSON.stringify({pollTimer: ind._pollTimer ?? null})}`);
+                check('no poll while the menu is closed', !ind._pollTimer, `pollTimer=${ind._pollTimer}`);
 
                 Main.panel.statusArea.quickSettings.menu.open(false);
                 await wait(500);
                 toggle.menu.open(false);
                 await wait(2000);
                 const shown = texts(toggle.menu.box);
+                check('poll runs while the menu is open', Boolean(ind._pollTimer), `pollTimer=${ind._pollTimer}`);
                 check('menu has rows', shown.length > 0, JSON.stringify(shown.slice(0, 12)));
                 if (active)
                     check('menu shows an ssh command', shown.some(t => /^ssh /.test(t)), '');
                 toggle.menu.close(false);
                 Main.panel.statusArea.quickSettings.menu.close(false);
                 await wait(6500);
-                lines.push(`info poll-after-close ${JSON.stringify({pollTimer: ind._pollTimer ?? null})}`);
+                check('poll stops when the menu closes', !ind._pollTimer, `pollTimer=${ind._pollTimer}`);
 
                 for (let i = 0; i < 3; i++) {
                     Main.extensionManager.disableExtension(UUID);

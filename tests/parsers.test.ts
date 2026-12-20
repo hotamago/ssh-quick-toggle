@@ -10,12 +10,18 @@ import {
     MAX_VISIBLE_COMMANDS,
     MAX_VISIBLE_PEERS,
     buildConnectionCommands,
+    buildStateKey,
     classifyInterface,
+    comparePeerAddresses,
+    decodeProcNetAddress,
     formatHostKeyFingerprint,
+    formatIpv6,
     globToRegExp,
+    hexToBytes,
     isAuthCancelledError,
     isVirtualInterface,
     parseIpAddresses,
+    parseProcNetIpv6RouteDefaults,
     parseProcNetRouteDefaults,
     parseProcNetTcpPeers,
     parseSocketListenPorts,
@@ -26,6 +32,7 @@ import {
     summarizePeers,
     type Address,
     type CryptoHelpers,
+    type StateKeyInput,
 } from '../src/lib/parsers.ts';
 
 test('isVirtualInterface identifies loopback and virtual/container bridges', () => {
@@ -151,6 +158,34 @@ test('resolveSshdPorts follows Include globs lexicographically, stops at Match, 
     assert.deepEqual(emptyPorts, [22]);
 });
 
+test('resolveSshdPorts accepts spaced equals, quoted includes, Match in included files and unreadable files', async () => {
+    const files = new Map<string, string>([
+        [
+            '/etc/ssh/sshd_config',
+            [
+                'Port = 2200',
+                'Include "/etc/ssh/sshd_config.d/*.conf"',
+                'Include /etc/ssh/sshd_config.d/missing.conf',
+            ].join('\n'),
+        ],
+        ['/etc/ssh/sshd_config.d/10-a.conf', 'Port=2222\nMatch User backup\n  Port 9999\n'],
+        ['/etc/ssh/sshd_config.d/20-b.conf', 'Port 2244\n'],
+    ]);
+    const dirs = new Map<string, string[]>([
+        ['/etc/ssh/sshd_config.d', ['10-a.conf', '20-b.conf']],
+    ]);
+
+    const ports = await resolveSshdPorts(
+        async p => {
+            if (p.endsWith('missing.conf'))
+                throw new Error('unreadable');
+            return files.get(p) ?? null;
+        },
+        async d => dirs.get(d) ?? [],
+    );
+    assert.deepEqual(ports, [2200, 2222, 2244]);
+});
+
 test('parseSocketListenPorts extracts TCP stream ports from systemd Socket Listen tuples', () => {
     const parsed = parseSocketListenPorts([
         ['Stream', '[::]:2222'],
@@ -196,6 +231,54 @@ test('parseProcNetTcpPeers reads established peers from /proc/net/tcp{,6}', () =
         '   1: 0100007F:0016 0300000A:D431 01 00000000:00000000 00:00000000 00000000  1000        0 7 1 0000000000000000 100 0 0 10 0',
     ].join('\n');
     assert.deepEqual(parseProcNetTcpPeers(custom, [2222]), ['10.0.0.2']);
+});
+
+test('parseProcNetTcpPeers falls back to port 22 for empty/invalid ports and keeps loopback peers', () => {
+    const header = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode';
+    const tcp = [
+        header,
+        // 127.0.0.1:22 <- 10.0.0.2:40000, ESTABLISHED
+        '   0: 0100007F:0016 0200000A:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 1 1 0000000000000000 100 0 0 10 0',
+        // 127.0.0.1:22 <- 127.0.0.1:40001, ESTABLISHED (a local `ssh localhost` session)
+        '   1: 0100007F:0016 0100007F:9C41 01 00000000:00000000 00:00000000 00000000  1000        0 2 1 0000000000000000 100 0 0 10 0',
+    ].join('\n');
+
+    assert.deepEqual(parseProcNetTcpPeers(tcp, []), ['10.0.0.2', '127.0.0.1']);
+    assert.deepEqual(parseProcNetTcpPeers(tcp, [0, 70000, NaN]), ['10.0.0.2', '127.0.0.1']);
+    assert.deepEqual(parseProcNetTcpPeers(tcp, null), ['10.0.0.2', '127.0.0.1']);
+});
+
+test('formatHostKeyFingerprint skips comments and invalid keys, labels unknown key types', () => {
+    const cryptoHelpers: CryptoHelpers = {
+        base64Decode: b64 => Uint8Array.from(Buffer.from(b64, 'base64')),
+        sha256Hex: bytes => createHash('sha256').update(bytes).digest('hex'),
+        base64Encode: bytes => Buffer.from(bytes).toString('base64'),
+    };
+    const keyBytes = randomBytes(51);
+    const b64 = keyBytes.toString('base64');
+    const expected = createHash('sha256').update(keyBytes).digest('base64').replace(/=+$/, '');
+
+    // Comments and blank lines are skipped; the first valid key wins.
+    assert.equal(
+        formatHostKeyFingerprint(`# comment\n\nssh-ed25519 ${b64} root@host\nssh-rsa ${b64} other@host\n`, cryptoHelpers),
+        `SHA256:${expected} (ED25519)`,
+    );
+
+    // A line whose base64 decodes to nothing is skipped.
+    const lenient: CryptoHelpers = {
+        ...cryptoHelpers,
+        base64Decode: text => (text === 'not-base64!' ? new Uint8Array(0) : Uint8Array.from(Buffer.from(text, 'base64'))),
+    };
+    assert.equal(
+        formatHostKeyFingerprint(`ssh-ed25519 not-base64!\nssh-rsa ${b64} root@host\n`, lenient),
+        `SHA256:${expected} (RSA)`,
+    );
+
+    // Unknown key types fall back to the upper-cased type name.
+    assert.equal(formatHostKeyFingerprint(`ssh-foo ${b64} root@host\n`, cryptoHelpers), `SHA256:${expected} (SSH-FOO)`);
+
+    assert.equal(formatHostKeyFingerprint('', cryptoHelpers), '');
+    assert.equal(formatHostKeyFingerprint(null, cryptoHelpers), '');
 });
 
 test('formatHostKeyFingerprint computes exact OpenSSH SHA256 fingerprint', () => {
@@ -256,6 +339,9 @@ test('buildConnectionCommands, summarizePeers, and isAuthCancelledError work as 
     assert.equal(isAuthCancelledError(new Error('GDBus.Error:org.freedesktop.PolicyKit1.Error.Failed: Authorization cancelled')), true);
     assert.equal(isAuthCancelledError(new Error('Authentication dialog was dismissed')), true);
     assert.equal(isAuthCancelledError(new Error('Unit ssh.service failed to start')), false);
+    assert.equal(isAuthCancelledError(null), false);
+    assert.equal(isAuthCancelledError(undefined), false);
+    assert.equal(isAuthCancelledError('Authorization cancelled'), true);
 });
 
 test('pickVariantDict unpacks only the requested properties', () => {
@@ -370,6 +456,7 @@ test('splitOverflow folds only when at least two rows would be hidden', () => {
     assert.equal(splitOverflow(rows(12), 4).hidden.length, 8);
     // A limit below one still shows one row before folding.
     assert.deepEqual(splitOverflow(rows(3), 0), {visible: [0], hidden: [1, 2]});
+    assert.deepEqual(splitOverflow(rows(3), -1), {visible: [0], hidden: [1, 2]});
 
     const items = rows(5);
     splitOverflow(items, 2);
@@ -383,4 +470,88 @@ test('summarizePeers sorts hosts numerically so rows stay put between refreshes'
     assert.equal(summary.uniquePeers, 4);
     assert.deepEqual(summary.displayList, ['10.0.0.2', '192.168.1.9', '192.168.1.10 (×2)', '2001:db8::1']);
     assert.deepEqual(summarizePeers([]), {total: 0, uniquePeers: 0, entries: [], displayList: []});
+
+    const ipv6 = summarizePeers(['2001:db8::10', '2001:db8::9', '2001:db8::2']);
+    assert.deepEqual(ipv6.displayList, ['2001:db8::2', '2001:db8::9', '2001:db8::10']);
+});
+
+test('comparePeerAddresses sorts IPs numerically', () => {
+    assert.deepEqual(
+        ['192.168.1.10', '192.168.1.9', '10.0.0.2'].sort(comparePeerAddresses),
+        ['10.0.0.2', '192.168.1.9', '192.168.1.10'],
+    );
+});
+
+test('formatIpv6 compresses the longest zero run and decodeProcNetAddress decodes /proc/net/tcp* addresses', () => {
+    const groupsToBytes = (...groups: number[]): Uint8Array => {
+        const bytes = new Uint8Array(16);
+        groups.forEach((group, index) => {
+            bytes[index * 2] = group >> 8;
+            bytes[index * 2 + 1] = group & 0xff;
+        });
+        return bytes;
+    };
+
+    assert.equal(formatIpv6(groupsToBytes(0, 0, 0, 0, 0, 0, 0, 0)), '::');
+    // A single zero group must not be compressed.
+    assert.equal(formatIpv6(groupsToBytes(0x2001, 0xdb8, 0, 1, 1, 1, 1, 1)), '2001:db8:0:1:1:1:1:1');
+    // Two equal runs: the first one wins.
+    assert.equal(formatIpv6(groupsToBytes(0x2001, 0, 0, 1, 0, 0, 1, 1)), '2001::1:0:0:1:1');
+    assert.equal(formatIpv6(groupsToBytes(0, 0, 1, 2, 3, 4, 5, 6)), '::1:2:3:4:5:6');
+    assert.equal(formatIpv6(groupsToBytes(1, 2, 3, 4, 5, 6, 0, 0)), '1:2:3:4:5:6::');
+    assert.equal(formatIpv6(groupsToBytes(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)), '2001:db8::1');
+
+    assert.equal(decodeProcNetAddress('0100007F'), '127.0.0.1');
+    assert.equal(decodeProcNetAddress('B80D0120000000000000000005000000'), '2001:db8::5');
+    assert.equal(decodeProcNetAddress('0000000000000000FFFF00000A01A8C0'), '192.168.1.10');
+    assert.equal(decodeProcNetAddress('xyz'), '');
+    assert.equal(decodeProcNetAddress('0100007'), '');
+});
+
+test('hexToBytes decodes hex and rejects odd or non-hex input', () => {
+    assert.deepEqual([...hexToBytes('00ff10')], [0x00, 0xff, 0x10]);
+    assert.deepEqual([...hexToBytes('')], []);
+    assert.throws(() => hexToBytes('abc'), /Invalid hex/);
+    assert.throws(() => hexToBytes('zz'), /Invalid hex/);
+});
+
+test('parseProcNetIpv6RouteDefaults finds IPv6 default routes ordered by metric', () => {
+    const routes = [
+        // default via fe80::1 on eth0, metric 1024 (0x400), RTF_UP|RTF_GATEWAY
+        '00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000400 00000000 00000000 00000003 eth0',
+        // 2001:db8::/64 on eth0, not a default route
+        '20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000000 00000000 00000001 eth0',
+        // default on wlan0 without RTF_UP
+        '00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000064 00000000 00000000 00000002 wlan0',
+        // default on wlan0, metric 100 (0x64), RTF_UP
+        '00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000064 00000000 00000000 00000001 wlan0',
+        // default on eth0 with a worse metric
+        '00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000800 00000000 00000000 00000001 eth0',
+    ].join('\n');
+    assert.deepEqual(parseProcNetIpv6RouteDefaults(routes), ['wlan0', 'eth0']);
+    assert.deepEqual(parseProcNetIpv6RouteDefaults(''), []);
+    assert.deepEqual(parseProcNetIpv6RouteDefaults(null), []);
+});
+
+test('buildStateKey changes only when the visible state changes', () => {
+    const base: StateKeyInput = {
+        installed: true,
+        systemdAvailable: true,
+        active: true,
+        ipMissing: false,
+        user: 'alice',
+        host: 'desk',
+        port: 22,
+        ports: [22],
+        addresses: [{iface: 'enp0s3', kind: 'LAN', ip: '10.0.2.15', family: 'inet', defaultRoute: true}],
+        fingerprint: 'SHA256:abc (ED25519)',
+        peers: ['10.0.2.2', '10.0.2.3'],
+        mdnsActive: true,
+    };
+    assert.equal(buildStateKey(base), buildStateKey({...base}));
+    assert.notEqual(buildStateKey(base), buildStateKey({...base, peers: ['10.0.2.2', '10.0.2.4']}));
+    assert.notEqual(buildStateKey(base), buildStateKey({...base, active: false}));
+    assert.notEqual(buildStateKey(base), buildStateKey({...base, systemdAvailable: false}));
+    assert.notEqual(buildStateKey(base), buildStateKey({...base, ipMissing: true}));
+    assert.notEqual(buildStateKey(base), buildStateKey({...base, addresses: []}));
 });

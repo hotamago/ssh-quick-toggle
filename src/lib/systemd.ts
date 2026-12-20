@@ -21,12 +21,17 @@ const SSH_UNIT_CANDIDATES = ['ssh.service', 'sshd.service', 'ssh.socket', 'sshd.
 const AVAHI_UNIT = 'avahi-daemon.service';
 
 const QUERY_TIMEOUT_MS = 10000;
+const REFRESH_TIMEOUT_MS = 3000;
 const INTERACTIVE_TIMEOUT_MS = 120000;
 const JOB_POLL_INTERVAL_MS = 250;
+const JOB_TIMEOUT_MS = 30000;
+const DISCOVERY_TTL_US = 60 * 1000 * 1000;
 
 /** Current state of the SSH units and Avahi, as read from systemd. */
 export interface SystemdUnitState {
     installed: boolean;
+    /** False when org.freedesktop.systemd1 is not on the bus at all. */
+    systemdAvailable: boolean;
     active: boolean;
     serviceUnit: string | null;
     socketUnit: string | null;
@@ -80,6 +85,19 @@ function isUnitActiveState(activeState: unknown): boolean {
     return activeState === 'active' || activeState === 'activating' || activeState === 'reloading';
 }
 
+/** True for bus errors that mean systemd itself is not reachable, not that a unit is missing. */
+function isSystemdUnavailableError(err: unknown): boolean {
+    if (!(err instanceof GLib.Error))
+        return false;
+    return err.matches(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN) ||
+        err.matches(Gio.DBusError, Gio.DBusError.NAME_HAS_NO_OWNER) ||
+        err.matches(Gio.DBusError, Gio.DBusError.DISCONNECTED) ||
+        err.matches(Gio.DBusError, Gio.DBusError.NO_REPLY) ||
+        err.matches(Gio.DBusError, Gio.DBusError.TIMEOUT) ||
+        err.matches(Gio.DBusError, Gio.DBusError.NO_SERVER) ||
+        err.matches(Gio.DBusError, Gio.DBusError.IO_ERROR);
+}
+
 /**
  * Controls OpenSSH systemd units and active login1 SSH sessions over D-Bus
  * using Polkit interactive authorization (zero pkexec or external root scripts).
@@ -96,6 +114,9 @@ export class SystemdSshController {
     private readonly _lastStates = new Map<string, UnitSignalState>(); // objectPath -> last state seen in a signal
     private _avahiPath: string | null = null;
     private _discovered = false;
+    private _discoveredAt = 0;
+    private _discovering: Promise<void> | null = null;
+    private _systemdAvailable = true;
 
     constructor(onChange: () => void) {
         this._bus = Gio.DBus.system;
@@ -124,11 +145,42 @@ export class SystemdSshController {
         await this._discoverUnits(cancellable);
     }
 
+    /**
+     * Re-discovers the units when the cached result is older than DISCOVERY_TTL_US.
+     * Called when the user opens the menu, so a system without OpenSSH is not
+     * re-probed on every refresh.
+     */
+    async refreshDiscovery(cancellable: Gio.Cancellable | null = null): Promise<void> {
+        if (this._destroyed)
+            return;
+        if (this._discovering) {
+            await this._discovering;
+            return;
+        }
+        if (this._discovered && GLib.get_monotonic_time() - this._discoveredAt < DISCOVERY_TTL_US)
+            return;
+        await this._discoverUnits(cancellable);
+    }
+
     private async _discoverUnits(cancellable: Gio.Cancellable | null = null): Promise<void> {
+        if (this._discovering)
+            return await this._discovering;
+        const promise = this._doDiscoverUnits(cancellable);
+        this._discovering = promise;
+        try {
+            await promise;
+        } finally {
+            if (this._discovering === promise)
+                this._discovering = null;
+        }
+    }
+
+    private async _doDiscoverUnits(cancellable: Gio.Cancellable | null = null): Promise<void> {
         this._clearUnitSignals();
         this._units.clear();
         this._avahiPath = null;
 
+        let unavailable = false;
         for (const candidate of SSH_UNIT_CANDIDATES) {
             try {
                 const reply = await dbusCall(
@@ -140,11 +192,11 @@ export class SystemdSshController {
                     new GLib.Variant('(s)', [candidate]),
                     new GLib.VariantType('(o)'),
                     Gio.DBusCallFlags.NONE,
-                    QUERY_TIMEOUT_MS,
+                    REFRESH_TIMEOUT_MS,
                     cancellable,
                 );
                 const [unitPath] = reply.deepUnpack<[string]>();
-                const props = await this._getProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, ['LoadState', 'Id'], cancellable);
+                const props = await this._getProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, ['LoadState', 'Id'], cancellable, REFRESH_TIMEOUT_MS);
                 if (props.LoadState === 'loaded' && typeof props.Id === 'string') {
                     if (!this._units.has(props.Id)) {
                         this._units.set(props.Id, unitPath);
@@ -154,34 +206,44 @@ export class SystemdSshController {
             } catch (e) {
                 if (isCancelledError(e))
                     throw e;
+                if (isSystemdUnavailableError(e)) {
+                    unavailable = true;
+                    break;
+                }
             }
         }
 
-        try {
-            const reply = await dbusCall(
-                this._bus,
-                SYSTEMD_BUS,
-                SYSTEMD_PATH,
-                SYSTEMD_MANAGER_IFACE,
-                'LoadUnit',
-                new GLib.Variant('(s)', [AVAHI_UNIT]),
-                new GLib.VariantType('(o)'),
-                Gio.DBusCallFlags.NONE,
-                QUERY_TIMEOUT_MS,
-                cancellable,
-            );
-            const [avahiPath] = reply.deepUnpack<[string]>();
-            const props = await this._getProps(SYSTEMD_BUS, avahiPath, SYSTEMD_UNIT_IFACE, ['LoadState'], cancellable);
-            if (props.LoadState === 'loaded') {
-                this._avahiPath = avahiPath;
-                this._watchUnitProperties(avahiPath);
+        if (!unavailable) {
+            try {
+                const reply = await dbusCall(
+                    this._bus,
+                    SYSTEMD_BUS,
+                    SYSTEMD_PATH,
+                    SYSTEMD_MANAGER_IFACE,
+                    'LoadUnit',
+                    new GLib.Variant('(s)', [AVAHI_UNIT]),
+                    new GLib.VariantType('(o)'),
+                    Gio.DBusCallFlags.NONE,
+                    REFRESH_TIMEOUT_MS,
+                    cancellable,
+                );
+                const [avahiPath] = reply.deepUnpack<[string]>();
+                const props = await this._getProps(SYSTEMD_BUS, avahiPath, SYSTEMD_UNIT_IFACE, ['LoadState'], cancellable, REFRESH_TIMEOUT_MS);
+                if (props.LoadState === 'loaded') {
+                    this._avahiPath = avahiPath;
+                    this._watchUnitProperties(avahiPath);
+                }
+            } catch (e) {
+                if (isCancelledError(e))
+                    throw e;
+                if (isSystemdUnavailableError(e))
+                    unavailable = true;
             }
-        } catch (e) {
-            if (isCancelledError(e))
-                throw e;
         }
 
+        this._systemdAvailable = !unavailable;
         this._discovered = true;
+        this._discoveredAt = GLib.get_monotonic_time();
     }
 
     private _watchUnitProperties(unitPath: string): void {
@@ -233,7 +295,7 @@ export class SystemdSshController {
     }
 
     // GetAll, then unpack only `names` (see pickVariantDict: unpacking every property floods the log).
-    private async _getProps(busName: string, objectPath: string, ifaceName: string, names: readonly string[], cancellable: Gio.Cancellable | null = null): Promise<Record<string, unknown>> {
+    private async _getProps(busName: string, objectPath: string, ifaceName: string, names: readonly string[], cancellable: Gio.Cancellable | null = null, timeoutMs = QUERY_TIMEOUT_MS): Promise<Record<string, unknown>> {
         const reply = await dbusCall(
             this._bus,
             busName,
@@ -243,13 +305,14 @@ export class SystemdSshController {
             new GLib.Variant('(s)', [ifaceName]),
             new GLib.VariantType('(a{sv})'),
             Gio.DBusCallFlags.NONE,
-            QUERY_TIMEOUT_MS,
+            timeoutMs,
             cancellable,
         );
         return pickVariantDict(reply.get_child_value(0), names);
     }
 
-    private async _getProp(busName: string, objectPath: string, ifaceName: string, propName: string, cancellable: Gio.Cancellable | null = null): Promise<unknown> {
+    // Properties.Get for a single property: GetAll would deserialize every property of the unit.
+    private async _getProp(busName: string, objectPath: string, ifaceName: string, propName: string, cancellable: Gio.Cancellable | null = null, timeoutMs = QUERY_TIMEOUT_MS): Promise<unknown> {
         const reply = await dbusCall(
             this._bus,
             busName,
@@ -259,60 +322,76 @@ export class SystemdSshController {
             new GLib.Variant('(ss)', [ifaceName, propName]),
             new GLib.VariantType('(v)'),
             Gio.DBusCallFlags.NONE,
-            QUERY_TIMEOUT_MS,
+            timeoutMs,
             cancellable,
         );
         const [variant] = reply.recursiveUnpack<[unknown]>();
         return variant;
     }
 
-    async getState(cancellable: Gio.Cancellable | null = null): Promise<SystemdUnitState> {
-        if (!this._discovered || this._units.size === 0)
+    async getState(cancellable: Gio.Cancellable | null = null, timeoutMs = REFRESH_TIMEOUT_MS): Promise<SystemdUnitState> {
+        if (!this._discovered || this._discovering)
             await this._discoverUnits(cancellable);
+
+        const entries = [...this._units.entries()];
+        const avahiPath = this._avahiPath;
+
+        // Independent queries run in parallel; one slow unit must not delay the others.
+        const [unitStates, mdnsActive] = await Promise.all([
+            Promise.all(entries.map(async ([id, unitPath]) => {
+                try {
+                    const activeState = await this._getProp(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, 'ActiveState', cancellable, timeoutMs);
+                    return {id, unitPath, active: isUnitActiveState(activeState)};
+                } catch (e) {
+                    if (isCancelledError(e))
+                        throw e;
+                    return {id, unitPath, active: false};
+                }
+            })),
+            avahiPath
+                ? this._getProp(SYSTEMD_BUS, avahiPath, SYSTEMD_UNIT_IFACE, 'ActiveState', cancellable, timeoutMs)
+                    .then(activeState => activeState === 'active')
+                    .catch((e: unknown) => {
+                        if (isCancelledError(e))
+                            throw e;
+                        return false;
+                    })
+                : Promise.resolve(false),
+        ]);
 
         let serviceUnit: string | null = null;
         let socketUnit: string | null = null;
         const activeServices: string[] = [];
-        const activeSockets: string[] = [];
-        let socketPorts: number[] = [];
-
-        for (const [id, unitPath] of this._units.entries()) {
-            const isSocket = id.endsWith('.socket');
-            if (isSocket && !socketUnit)
-                socketUnit = id;
-            else if (!isSocket && !serviceUnit)
-                serviceUnit = id;
-
-            try {
-                const props = await this._getProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, ['ActiveState'], cancellable);
-                if (isUnitActiveState(props.ActiveState)) {
-                    if (isSocket) {
-                        activeSockets.push(id);
-                        try {
-                            const listen = await this._getProp(SYSTEMD_BUS, unitPath, SYSTEMD_SOCKET_IFACE, 'Listen', cancellable);
-                            const parsed = parseSocketListenPorts(listen);
-                            if (parsed.length > 0)
-                                socketPorts = parsed;
-                        } catch {
-                            // Ignore socket Listen query failure
-                        }
-                    } else {
-                        activeServices.push(id);
-                    }
-                }
-            } catch (e) {
-                if (isCancelledError(e))
-                    throw e;
+        const activeSockets: {id: string; unitPath: string}[] = [];
+        for (const {id, unitPath, active} of unitStates) {
+            if (id.endsWith('.socket')) {
+                if (!socketUnit)
+                    socketUnit = id;
+                if (active)
+                    activeSockets.push({id, unitPath});
+            } else {
+                if (!serviceUnit)
+                    serviceUnit = id;
+                if (active)
+                    activeServices.push(id);
             }
         }
 
-        let mdnsActive = false;
-        if (this._avahiPath) {
-            try {
-                const avahiProps = await this._getProps(SYSTEMD_BUS, this._avahiPath, SYSTEMD_UNIT_IFACE, ['ActiveState'], cancellable);
-                mdnsActive = avahiProps.ActiveState === 'active';
-            } catch {
-                mdnsActive = false;
+        let socketPorts: number[] = [];
+        if (activeSockets.length > 0) {
+            const listens = await Promise.all(activeSockets.map(async ({unitPath}) => {
+                try {
+                    const listen = await this._getProp(SYSTEMD_BUS, unitPath, SYSTEMD_SOCKET_IFACE, 'Listen', cancellable, timeoutMs);
+                    return parseSocketListenPorts(listen);
+                } catch (e) {
+                    if (isCancelledError(e))
+                        throw e;
+                    return [];
+                }
+            }));
+            for (const parsed of listens) {
+                if (parsed.length > 0)
+                    socketPorts = parsed;
             }
         }
 
@@ -321,23 +400,30 @@ export class SystemdSshController {
 
         return {
             installed,
+            systemdAvailable: this._systemdAvailable,
             active,
             serviceUnit,
             socketUnit,
             // Stop socket units first so systemd does not re-spawn the service on new connections
-            activeUnits: [...activeSockets, ...activeServices],
+            activeUnits: [...activeSockets.map(socket => socket.id), ...activeServices],
             socketPorts,
             mdnsActive,
         };
     }
 
     private async _runUnitJob(methodName: string, unitName: string, cancellable: Gio.Cancellable | null = null): Promise<void> {
+        // Captured once: a re-discovery during the job must not make the poll lose the unit.
+        const unitPath = this._units.get(unitName) ?? null;
+        if (!unitPath)
+            throw new Error(`${methodName} ${unitName}: unit not found`);
+
         let targetJobPath: string | null = null;
         let finished = false;
         const bufferedJobs = new Map<string, string>();
         let subId = 0;
         let cancelId = 0;
         let pollId = 0;
+        let timeoutId = 0;
 
         return await new Promise<void>((resolve, reject) => {
             const cleanup = (): void => {
@@ -354,6 +440,11 @@ export class SystemdSshController {
                     GLib.source_remove(pollId);
                     pollId = 0;
                 }
+                if (timeoutId) {
+                    GLib.source_remove(timeoutId);
+                    timeoutId = 0;
+                }
+                bufferedJobs.clear();
             };
 
             const finishWithResult = (result: string): void => {
@@ -386,9 +477,18 @@ export class SystemdSshController {
             );
 
             if (cancellable) {
-                cancelId = cancellable.connect(() => {
+                const cancel = cancellable;
+                cancelId = cancel.connect(() => {
                     if (finished)
                         return;
+                    // g_cancellable_disconnect() blocks until the running handler returns, so it
+                    // cannot be called from inside the handler; defer it to an idle.
+                    const id = cancelId;
+                    cancelId = 0;
+                    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        cancel.disconnect(id);
+                        return GLib.SOURCE_REMOVE;
+                    });
                     cleanup();
                     reject(GLib.Error.new_literal(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED, 'Cancelled'));
                 });
@@ -416,19 +516,45 @@ export class SystemdSshController {
                     return;
                 }
 
-                // Guard against missed signals: poll job presence until JobRemoved or unit settles.
+                // Overall job timeout: a missed JobRemoved or a unit that never settles must
+                // not leave the toggle busy forever. It starts after the (interactive) call
+                // returns, so a slow Polkit prompt is not cut short.
+                timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, JOB_TIMEOUT_MS, () => {
+                    timeoutId = 0;
+                    if (!finished) {
+                        cleanup();
+                        reject(new Error(`${methodName} ${unitName}: timed out after ${JOB_TIMEOUT_MS / 1000} s`));
+                    }
+                    return GLib.SOURCE_REMOVE;
+                });
+
+                // Guard against missed signals: poll the unit state until JobRemoved or the unit settles.
                 const desiredActive = methodName === 'StartUnit';
-                const unitPath = this._units.get(unitName);
+                let pollBusy = false;
                 pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, JOB_POLL_INTERVAL_MS, () => {
-                    if (finished || !unitPath)
+                    if (finished)
                         return GLib.SOURCE_REMOVE;
-                    this._getProps(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, ['ActiveState'], cancellable).then(props => {
-                        if (finished)
-                            return;
-                        const active = isUnitActiveState(props.ActiveState);
-                        if (active === desiredActive && props.ActiveState !== 'activating' && props.ActiveState !== 'deactivating')
-                            finishWithResult('done');
-                    }).catch(() => {});
+                    // One query at a time: a hung systemd must not accumulate a call per tick.
+                    if (pollBusy)
+                        return GLib.SOURCE_CONTINUE;
+                    pollBusy = true;
+                    this._getProp(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, 'ActiveState', cancellable, QUERY_TIMEOUT_MS)
+                        .then(activeState => {
+                            if (finished)
+                                return;
+                            if (desiredActive) {
+                                if (activeState === 'failed' || activeState === 'inactive')
+                                    finishWithResult(String(activeState));
+                                else if (isUnitActiveState(activeState) && activeState !== 'activating')
+                                    finishWithResult('done');
+                            } else if (!isUnitActiveState(activeState) && activeState !== 'deactivating') {
+                                finishWithResult('done');
+                            }
+                        })
+                        .catch(() => {})
+                        .finally(() => {
+                            pollBusy = false;
+                        });
                     return GLib.SOURCE_CONTINUE;
                 });
             }).catch(err => {
@@ -441,7 +567,7 @@ export class SystemdSshController {
     }
 
     async start(cancellable: Gio.Cancellable | null = null): Promise<void> {
-        const state = await this.getState(cancellable);
+        const state = await this.getState(cancellable, QUERY_TIMEOUT_MS);
         const target = state.serviceUnit ?? state.socketUnit;
         if (!target)
             throw new Error('OpenSSH server unit not found (ssh.service / sshd.service).');
@@ -449,7 +575,7 @@ export class SystemdSshController {
     }
 
     async stop({disconnectSessions = true}: {disconnectSessions?: boolean} = {}, cancellable: Gio.Cancellable | null = null): Promise<void> {
-        const state = await this.getState(cancellable);
+        const state = await this.getState(cancellable, QUERY_TIMEOUT_MS);
         for (const unit of state.activeUnits)
             await this._runUnitJob('StopUnit', unit, cancellable);
 

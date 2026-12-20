@@ -229,3 +229,15 @@ msgstr ""
 #: src/prefs.ts
 msgid "Username override"
 msgstr ""
+
+#: src/extension.ts
+msgid "systemd unavailable"
+msgstr ""
+
+#: src/extension.ts
+msgid "systemd is not available on this system."
+msgstr ""
+
+#: src/extension.ts
+msgid "The ip tool is missing — install iproute2 to detect network addresses."
+msgstr ""

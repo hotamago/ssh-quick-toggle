@@ -92,6 +92,22 @@ export interface PeerSummary {
     displayList: string[];
 }
 
+/** The fields of the SSH status that decide whether the menu must be rebuilt. */
+export interface StateKeyInput {
+    installed: boolean;
+    systemdAvailable: boolean;
+    active: boolean;
+    ipMissing: boolean;
+    user: string;
+    host: string;
+    port: number;
+    ports: readonly number[];
+    addresses: readonly Address[];
+    fingerprint: string;
+    peers: readonly string[];
+    mdnsActive: boolean;
+}
+
 /** Crypto primitives injected so this module stays free of gi:// imports. */
 export interface CryptoHelpers {
     base64Decode: (text: string) => Uint8Array;
@@ -294,12 +310,8 @@ function tokenizeConfigLine(rawLine: string): string[] {
                 current += ch;
         } else if (ch === '"' || ch === "'") {
             quote = ch;
-        } else if (/\s/.test(ch)) {
-            if (current) {
-                tokens.push(current);
-                current = '';
-            }
-        } else if (tokens.length === 0 && ch === '=') {
+        } else if (/\s/.test(ch) || ch === '=') {
+            // sshd_config allows one `=` between keyword and value, with optional whitespace.
             if (current) {
                 tokens.push(current);
                 current = '';
@@ -436,7 +448,7 @@ export function parseSocketListenPorts(listenEntries: unknown): number[] {
 }
 
 // RFC 5952: lowercase, no leading zeros, longest run of two or more zero groups as `::`.
-function formatIpv6(bytes: Uint8Array): string {
+export function formatIpv6(bytes: Uint8Array): string {
     const groups: number[] = [];
     for (let i = 0; i < 16; i += 2)
         groups.push((bytes[i] << 8) | bytes[i + 1]);
@@ -465,7 +477,7 @@ function formatIpv6(bytes: Uint8Array): string {
 }
 
 // /proc/net/tcp* stores each 32-bit word of an address in little-endian byte order.
-function decodeProcNetAddress(hex: string): string {
+export function decodeProcNetAddress(hex: string): string {
     if (!/^[0-9A-Fa-f]{8}$/.test(hex) && !/^[0-9A-Fa-f]{32}$/.test(hex))
         return '';
 
@@ -532,6 +544,8 @@ export function parseProcNetTcpPeers(text: string | null, ports: number[] | null
  */
 export function hexToBytes(hex: string): Uint8Array {
     const clean = hex.trim();
+    if (clean.length % 2 !== 0 || !/^[0-9A-Fa-f]*$/.test(clean))
+        throw new Error(`Invalid hex string: ${hex}`);
     const out = new Uint8Array(clean.length / 2);
     for (let i = 0; i < clean.length; i += 2)
         out[i / 2] = Number.parseInt(clean.slice(i, i + 2), 16);
@@ -592,6 +606,39 @@ export function parseProcNetRouteDefaults(text: string | null): string[] {
         if ((Number.parseInt(flags, 16) & 0x1) === 0)
             return;
         candidates.push({iface, metric: Number.parseInt(metric, 10), index});
+    });
+    candidates.sort((a, b) => a.metric - b.metric || a.index - b.index);
+
+    const out: string[] = [];
+    for (const {iface} of candidates) {
+        if (!out.includes(iface))
+            out.push(iface);
+    }
+    return out;
+}
+
+/**
+ * Parses `/proc/net/ipv6_route` into the interface names that carry an IPv6 default route,
+ * lowest metric first. A default route has an all-zero destination and prefix length 00;
+ * the metric is hexadecimal. A missing file (IPv6 disabled) means no default routes.
+ */
+export function parseProcNetIpv6RouteDefaults(text: string | null): string[] {
+    if (!text || !text.trim())
+        return [];
+
+    const candidates: {iface: string; metric: number; index: number}[] = [];
+    text.split(/\r?\n/).forEach((rawLine, index) => {
+        const cols = rawLine.trim().split(/\s+/);
+        if (cols.length < 10)
+            return;
+        const [destination, prefixLength, , , , metric, , , flags, iface] = cols;
+        if (destination !== '00000000000000000000000000000000' || prefixLength !== '00')
+            return;
+        if (!/^[0-9A-Fa-f]+$/.test(flags) || !/^[0-9A-Fa-f]+$/.test(metric))
+            return;
+        if ((Number.parseInt(flags, 16) & 0x1) === 0)
+            return;
+        candidates.push({iface, metric: Number.parseInt(metric, 16), index});
     });
     candidates.sort((a, b) => a.metric - b.metric || a.index - b.index);
 
@@ -692,6 +739,14 @@ export function splitOverflow<T>(items: readonly T[], maxVisible: number): {visi
 const ipCollator = new Intl.Collator('en', {numeric: true});
 
 /**
+ * Compares peer addresses the way the menu orders them: numeric IP order, so
+ * `192.168.1.9` comes before `192.168.1.10`.
+ */
+export function comparePeerAddresses(a: string, b: string): number {
+    return ipCollator.compare(a, b);
+}
+
+/**
  * Groups duplicate peer IPs. `entries` is sorted by address so menu rows do not jump
  * around between refreshes; `displayList` holds the matching row texts.
  */
@@ -702,7 +757,7 @@ export function summarizePeers(peers: readonly string[]): PeerSummary {
 
     const entries = [...counts.entries()]
         .map(([ip, count]) => ({ip, count}))
-        .sort((a, b) => ipCollator.compare(a.ip, b.ip));
+        .sort((a, b) => comparePeerAddresses(a.ip, b.ip));
 
     return {
         total: peers.length,
@@ -710,6 +765,27 @@ export function summarizePeers(peers: readonly string[]): PeerSummary {
         entries,
         displayList: entries.map(({ip, count}) => (count > 1 ? `${ip} (×${count})` : ip)),
     };
+}
+
+/**
+ * Builds a cheap change key for the menu state: scalar fields plus the (already sorted)
+ * peers, instead of JSON.stringify() of the whole state on every refresh.
+ */
+export function buildStateKey(st: StateKeyInput): string {
+    return [
+        st.installed ? '1' : '0',
+        st.systemdAvailable ? '1' : '0',
+        st.active ? '1' : '0',
+        st.ipMissing ? '1' : '0',
+        st.user,
+        st.host,
+        String(st.port),
+        st.ports.join(','),
+        st.addresses.map(a => `${a.iface},${a.ip},${a.family},${a.defaultRoute ? 1 : 0}`).join(';'),
+        st.fingerprint,
+        st.peers.join(','),
+        st.mdnsActive ? '1' : '0',
+    ].join('\n');
 }
 
 /**

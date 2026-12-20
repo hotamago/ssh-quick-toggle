@@ -14,11 +14,12 @@ import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/q
 import {
     MAX_VISIBLE_COMMANDS,
     MAX_VISIBLE_PEERS,
+    buildStateKey,
     isAuthCancelledError,
     splitOverflow,
     summarizePeers,
 } from './lib/parsers.ts';
-import {AddressReader, collectSshStatus, errorMessage, isCancelledError, type SshStatus} from './lib/system.ts';
+import {AddressReader, SshDataCache, collectSshStatus, errorMessage, isCancelledError, type SshStatus} from './lib/system.ts';
 import {SystemdSshController} from './lib/systemd.ts';
 
 const SETTING_REFRESH_KEYS = [
@@ -115,7 +116,11 @@ class SshToggle extends QuickMenuToggle {
         this.menu.setHeader(gicon, _('SSH Server'), _('Allow remote connections via SSH'));
         this.section = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this.section);
-        this.connect('clicked', () => this._owner.onToggleClicked());
+        this.connect('clicked', () => {
+            this._owner.onToggleClicked().catch((e: unknown) => {
+                console.warn(`[ssh-quick-toggle] toggle: ${errorMessage(e)}`);
+            });
+        });
     }
 }
 
@@ -132,22 +137,29 @@ class SshIndicator extends SystemIndicator {
     private _state: SshStatus | null = null;
     private _stateKey = '';
     private _busy = false;
-    private _refreshing = false;
+    private _refreshPromise: Promise<void> | null = null;
     private _refreshQueued = false;
     private _destroyed = false;
     private _pollTimer = 0;
+    private _menuDirty = false;
     private _settingsSignalIds: number[] = [];
     private readonly _systemd: SystemdSshController;
     private readonly _addressReader: AddressReader;
+    private readonly _cache: SshDataCache;
 
     // Folded groups ("N more addresses") the user has opened, by key, so a menu
     // rebuild while the menu is up keeps them open. Cleared once the menu has
     // closed, so the menu always opens compact.
     private _expanded = new Set<string>();
     private readonly _expanders = new Map<string, PopupMenu.PopupSubMenuMenuItem>();
+    // Every item added to the section or an expander, so hover state can be cleared
+    // without the private _getMenuItems() API.
+    private _allItems: PopupMenu.PopupMenuBase.MenuItemType[] = [];
 
     private readonly _networkMonitor: Gio.NetworkMonitor;
     private _networkChangedId = 0;
+    private readonly _panelMenu: PopupMenu.PopupMenu | null;
+    private _panelMenuOpenId = 0;
 
     constructor(ext: SshQuickToggleExtension) {
         super();
@@ -163,20 +175,45 @@ class SshIndicator extends SystemIndicator {
         this._toggle = new SshToggle(this, gicon);
         this.quickSettingsItems.push(this._toggle);
 
-        this._systemd = new SystemdSshController(() => this.refresh());
         this._addressReader = new AddressReader();
+        this._cache = new SshDataCache();
+        this._systemd = new SystemdSshController(() => {
+            // A unit state change can change the socket ports; the file monitors are off
+            // while SSH is off, so drop the fingerprint too.
+            this._cache.invalidatePorts();
+            this._cache.invalidateFingerprint();
+            this.refresh();
+        });
 
         this._toggle.menu.connect('open-state-changed', (_menu, open) => {
             if (open) {
                 this._addressReader.invalidate();
-                this.refresh();
+                if (this._menuDirty && this._state)
+                    this._rebuildMenu(this._state, buildStateKey(this._state));
+                this._systemd.refreshDiscovery(this._cancellable)
+                    .catch((e: unknown) => {
+                        if (!isCancelledError(e))
+                            console.warn(`[ssh-quick-toggle] discovery: ${errorMessage(e)}`);
+                    })
+                    .finally(() => this.refresh());
             }
+            this._updatePolling();
         });
         this._toggle.menu.connect('menu-closed', () => {
             this._expanded.clear();
             for (const expander of this._expanders.values())
                 expander.menu.close(PopupAnimation.NONE);
         });
+
+        // The toggle's subtitle (session count, first address) shows on the Quick Settings panel while the
+        // submenu is closed and nothing polls: refresh once each time the panel opens.
+        this._panelMenu = Main.panel.statusArea.quickSettings?.menu ?? null;
+        if (this._panelMenu) {
+            this._panelMenuOpenId = this._panelMenu.connect('open-state-changed', (_menu, open) => {
+                if (open)
+                    this.refresh();
+            });
+        }
 
         this._networkMonitor = Gio.NetworkMonitor.get_default();
         this._networkChangedId = this._networkMonitor.connect('network-changed', () => {
@@ -187,6 +224,10 @@ class SshIndicator extends SystemIndicator {
         for (const key of SETTING_REFRESH_KEYS) {
             this._settingsSignalIds.push(
                 this._settings.connect(`changed::${key}`, () => {
+                    if (key === 'port-override')
+                        this._cache.invalidatePorts();
+                    else if (key === 'show-fingerprint')
+                        this._cache.invalidateFingerprint();
                     this._stateKey = '';
                     this.refresh();
                 }),
@@ -199,8 +240,7 @@ class SshIndicator extends SystemIndicator {
         );
         this._settingsSignalIds.push(
             this._settings.connect('changed::poll-interval', () => {
-                if (this._state?.active)
-                    this._setPollingEnabled(true, true);
+                this._updatePolling(true);
             }),
         );
 
@@ -220,23 +260,37 @@ class SshIndicator extends SystemIndicator {
     private _onDestroy(): void {
         this._destroyed = true;
         this._cancellable.cancel();
-        this._setPollingEnabled(false);
+        this._updatePolling();
         if (this._networkChangedId) {
             this._networkMonitor.disconnect(this._networkChangedId);
             this._networkChangedId = 0;
         }
+        if (this._panelMenuOpenId) {
+            this._panelMenu?.disconnect(this._panelMenuOpenId);
+            this._panelMenuOpenId = 0;
+        }
         for (const id of this._settingsSignalIds)
             this._settings.disconnect(id);
         this._settingsSignalIds = [];
+        this._cache.destroy();
         this._systemd.destroy();
     }
 
-    private _setPollingEnabled(enabled: boolean, reset = false): void {
-        if ((!enabled || reset) && this._pollTimer) {
+    // The poll only runs while the menu is open: a closed menu has no data that needs it.
+    private _updatePolling(reset = false): void {
+        if (reset && this._pollTimer) {
             GLib.source_remove(this._pollTimer);
             this._pollTimer = 0;
         }
-        if (enabled && !this._pollTimer && !this._destroyed) {
+        const enabled = !this._destroyed && this._toggle.menu.isOpen;
+        if (!enabled) {
+            if (this._pollTimer) {
+                GLib.source_remove(this._pollTimer);
+                this._pollTimer = 0;
+            }
+            return;
+        }
+        if (!this._pollTimer) {
             const interval = Math.max(2, this._settings.get_int('poll-interval'));
             this._pollTimer = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, interval, () => {
                 this.refresh();
@@ -255,34 +309,42 @@ class SshIndicator extends SystemIndicator {
             Main.notify(title, body);
     }
 
-    async refresh(): Promise<void> {
+    // Never rejects: callers from signals and timers can fire and forget. A call made while a
+    // refresh is running queues one more pass and resolves with it, so `await refresh()` after
+    // a toggle really sees the new state.
+    refresh(): Promise<void> {
         if (this._destroyed)
-            return;
-        if (this._refreshing) {
+            return Promise.resolve();
+        if (this._refreshPromise) {
             this._refreshQueued = true;
-            return;
+            return this._refreshPromise;
         }
+        this._refreshPromise = this._runRefresh();
+        return this._refreshPromise;
+    }
 
-        this._refreshing = true;
+    private async _runRefresh(): Promise<void> {
         try {
-            const st = await collectSshStatus(
-                this._systemd,
-                this._settings,
-                _('mDNS (local network)'),
-                this._addressReader,
-                this._cancellable,
-            );
-            if (!this._destroyed)
-                this._apply(st);
-        } catch (e) {
-            if (!isCancelledError(e))
-                console.warn(`[ssh-quick-toggle] refresh: ${errorMessage(e)}`);
-        } finally {
-            this._refreshing = false;
-            if (this._refreshQueued && !this._destroyed) {
+            do {
                 this._refreshQueued = false;
-                this.refresh();
-            }
+                try {
+                    const st = await collectSshStatus(
+                        this._systemd,
+                        this._settings,
+                        _('mDNS (local network)'),
+                        this._addressReader,
+                        this._cache,
+                        this._cancellable,
+                    );
+                    if (!this._destroyed)
+                        this._apply(st);
+                } catch (e) {
+                    if (!isCancelledError(e))
+                        console.warn(`[ssh-quick-toggle] refresh: ${errorMessage(e)}`);
+                }
+            } while (this._refreshQueued && !this._destroyed);
+        } finally {
+            this._refreshPromise = null;
         }
     }
 
@@ -316,9 +378,13 @@ class SshIndicator extends SystemIndicator {
 
         if (this._destroyed)
             return;
-        this._busy = false;
         this._stateKey = '';
         await this.refresh();
+        this._busy = false;
+        if (this._destroyed)
+            return;
+        if (this._state)
+            this._updateSubtitle(this._state);
 
         if (turnOn && this._state?.active) {
             const firstCmd = this._state.commands[0];
@@ -339,38 +405,54 @@ class SshIndicator extends SystemIndicator {
         this._state = st;
         this._syncIndicatorVisibility();
         this._toggle.checked = st.active;
-        this._setPollingEnabled(st.active);
+        this._cache.setMonitorsEnabled(st.active);
 
-        const peerSummary = summarizePeers(st.peers);
-        if (!this._busy) {
-            if (!st.installed) {
-                this._toggle.subtitle = _('Not installed');
-            } else if (!st.active) {
-                this._toggle.subtitle = _('Off');
-            } else if (peerSummary.total > 0) {
-                this._toggle.subtitle = ngettext(
-                    '%d active session',
-                    '%d active sessions',
-                    peerSummary.total,
-                ).format(peerSummary.total);
-            } else {
-                this._toggle.subtitle = st.addresses[0]?.ip ?? _('No network IP');
-            }
+        if (!this._busy)
+            this._updateSubtitle(st);
+
+        // A closed menu is invisible: remember that it is stale and rebuild it on open.
+        if (!this._toggle.menu.isOpen) {
+            this._menuDirty = true;
+            return;
         }
 
         // Rebuild menu only when state actually changes to prevent hover flicker.
-        const key = JSON.stringify(st);
-        if (key === this._stateKey)
+        const key = buildStateKey(st);
+        if (!this._menuDirty && key === this._stateKey)
             return;
-        this._stateKey = key;
+        this._rebuildMenu(st, key);
+    }
 
+    private _updateSubtitle(st: SshStatus): void {
+        if (!st.systemdAvailable) {
+            this._toggle.subtitle = _('systemd unavailable');
+        } else if (!st.installed) {
+            this._toggle.subtitle = _('Not installed');
+        } else if (!st.active) {
+            this._toggle.subtitle = _('Off');
+        } else if (st.peers.length > 0) {
+            this._toggle.subtitle = ngettext(
+                '%d active session',
+                '%d active sessions',
+                st.peers.length,
+            ).format(st.peers.length);
+        } else {
+            this._toggle.subtitle = st.addresses[0]?.ip ?? _('No network IP');
+        }
+    }
+
+    private _rebuildMenu(st: SshStatus, key: string): void {
+        this._stateKey = key;
+        this._menuDirty = false;
+
+        const peerSummary = summarizePeers(st.peers);
         const sec = this._toggle.section;
         // Clear active hover state before removing children to avoid "already disposed" warnings.
-        const folded = [...this._expanders.values()].flatMap(e => e.menu._getMenuItems());
-        for (const item of [...sec._getMenuItems(), ...folded]) {
+        for (const item of this._allItems) {
             if ('active' in item && item.active)
                 item.active = false;
         }
+        this._allItems = [];
         // Close open expanders first: the toggle menu keeps a reference to its open
         // submenu and would later try to close it after it has been destroyed.
         const reopen = new Set(this._expanded);
@@ -380,35 +462,45 @@ class SshIndicator extends SystemIndicator {
         this._expanded = reopen;
         sec.removeAll();
 
-        if (!st.installed) {
-            sec.addMenuItem(infoItem(_('OpenSSH server is not installed.')));
-            sec.addMenuItem(infoItem(_('Install openssh-server (Ubuntu/Debian/Fedora) or openssh (Arch).')));
+        const add = (item: PopupMenu.PopupMenuBase.MenuItemType): void => {
+            sec.addMenuItem(item);
+            this._allItems.push(item);
+        };
+
+        if (!st.systemdAvailable) {
+            add(infoItem(_('systemd is not available on this system.')));
+        } else if (!st.installed) {
+            add(infoItem(_('OpenSSH server is not installed.')));
+            add(infoItem(_('Install openssh-server (Ubuntu/Debian/Fedora) or openssh (Arch).')));
         } else if (!st.active) {
-            sec.addMenuItem(infoItem(_('SSH server is currently off.')));
-            sec.addMenuItem(infoItem(_('Turn on to accept incoming SSH connections.')));
+            add(infoItem(_('SSH server is currently off.')));
+            add(infoItem(_('Turn on to accept incoming SSH connections.')));
         } else {
-            if (st.commands.length === 0)
-                sec.addMenuItem(infoItem(_('No network IP address — check your connection.')));
+            if (st.commands.length === 0) {
+                add(infoItem(st.ipMissing
+                    ? _('The ip tool is missing — install iproute2 to detect network addresses.')
+                    : _('No network IP address — check your connection.')));
+            }
 
             const onCopy = (text: string): void => this._notify(_('Copied'), text);
             const commands = splitOverflow(st.commands, MAX_VISIBLE_COMMANDS);
             for (const c of commands.visible)
-                sec.addMenuItem(copyItem(c.cmd, c.label, {onCopy}));
+                add(copyItem(c.cmd, c.label, {onCopy}));
             this._addExpander(sec, 'commands', ngettext(
                 '%d more address',
                 '%d more addresses',
                 commands.hidden.length,
             ).format(commands.hidden.length), commands.hidden.map(c => copyItem(c.cmd, c.label, {onCopy})));
 
-            sec.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            add(new PopupMenu.PopupSeparatorMenuItem());
 
             const accountText = st.port !== 22
                 ? _('Account: %s · Port %d').format(st.user, st.port)
                 : _('Account: %s').format(st.user);
-            sec.addMenuItem(infoItem(accountText));
+            add(infoItem(accountText));
 
             if (st.fingerprint) {
-                sec.addMenuItem(copyItem(
+                add(copyItem(
                     st.fingerprint,
                     _('Host key (compare on client prompt)'),
                     {fingerprint: true, onCopy},
@@ -416,34 +508,34 @@ class SshIndicator extends SystemIndicator {
             }
 
             if (peerSummary.total > 0) {
-                sec.addMenuItem(infoItem(ngettext(
+                add(infoItem(ngettext(
                     '%d active session',
                     '%d active sessions',
                     peerSummary.total,
                 ).format(peerSummary.total), 'ssh-quick-toggle-caption'));
                 const peers = splitOverflow(peerSummary.displayList, MAX_VISIBLE_PEERS);
                 for (const text of peers.visible)
-                    sec.addMenuItem(peerItem(text));
+                    add(peerItem(text));
                 this._addExpander(sec, 'peers', ngettext(
                     '%d more host',
                     '%d more hosts',
                     peers.hidden.length,
                 ).format(peers.hidden.length), peers.hidden.map(peerItem));
             } else {
-                sec.addMenuItem(infoItem(_('No active sessions')));
+                add(infoItem(_('No active sessions')));
             }
         }
 
-        sec.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        add(new PopupMenu.PopupSeparatorMenuItem());
         const settingsItem = new PopupMenu.PopupMenuItem(_('Settings…'));
         settingsItem.connect('activate', () => {
             Main.panel.statusArea.quickSettings?.menu?.close();
             this._ext.openPreferences();
         });
-        sec.addMenuItem(settingsItem);
+        add(settingsItem);
 
-        for (const [key, expander] of this._expanders) {
-            if (this._expanded.has(key))
+        for (const [expanderKey, expander] of this._expanders) {
+            if (this._expanded.has(expanderKey))
                 expander.menu.open(PopupAnimation.NONE);
         }
     }
@@ -453,8 +545,10 @@ class SshIndicator extends SystemIndicator {
         if (items.length === 0)
             return;
         const expander = new PopupMenu.PopupSubMenuMenuItem(title);
-        for (const item of items)
+        for (const item of items) {
             expander.menu.addMenuItem(item);
+            this._allItems.push(item);
+        }
         expander.menu.connect('open-state-changed', (_menu, open) => {
             if (open)
                 this._expanded.add(key);
@@ -462,6 +556,7 @@ class SshIndicator extends SystemIndicator {
                 this._expanded.delete(key);
         });
         section.addMenuItem(expander);
+        this._allItems.push(expander);
         this._expanders.set(key, expander);
     }
 }
