@@ -70,7 +70,7 @@ Open settings directly from **Settings…** at the bottom of the SSH Quick Setti
 | Disconnect active sessions on stop | `true` | Terminate remote SSH sessions via `logind` when turning SSH off |
 | Show top-bar indicator | `true` | Show an icon in the system tray while SSH is running |
 | Show desktop notifications | `true` | Notify on SSH start and when copying commands/fingerprints |
-| Refresh interval | `5s` | Polling interval (`2`–`60` seconds) while SSH is active |
+| Refresh interval | `5s` | Polling interval (`2`–`60` seconds) while the SSH menu is open |
 | Show host key fingerprint | `true` | Display SHA-256 fingerprint from `/etc/ssh/ssh_host_*_key.pub` |
 | Show mDNS command | `true` | Include `ssh <user>@<hostname>.local` when Avahi is running |
 | Show IPv6 addresses | `false` | Include non-deprecated global IPv6 addresses |
@@ -81,7 +81,7 @@ Open settings directly from **Settings…** at the bottom of the SSH Quick Setti
 
 Instead of wrapping `systemctl` inside a privileged helper script invoked via `pkexec`, SSH Quick Toggle talks directly to `org.freedesktop.systemd1` and `org.freedesktop.login1` over System D-Bus with `ALLOW_INTERACTIVE_AUTHORIZATION`.
 
-- **Zero background polling when off:** When SSH is inactive, the extension subscribes to systemd `PropertiesChanged` events and consumes zero periodic subprocess calls.
+- **No background polling:** The extension polls only while its menu is open. Otherwise it follows systemd `PropertiesChanged` signals and refreshes once when the Quick Settings panel opens, so it does no periodic work.
 - **Asynchronous I/O:** Active sessions and the default route are read from `/proc/net` (no `ss`), `ip -j addr` runs only when the network changes or the menu opens, and `sshd_config` parsing and SHA-256 host key hashing (`GLib.compute_checksum_for_data`) run asynchronously without blocking the GNOME Shell compositor thread.
 - **Strict teardown:** All D-Bus subscriptions, timeouts, `Gio.Cancellable` handles, and settings signals are cleaned up in `disable()`.
 
@@ -95,6 +95,8 @@ npm run check  # Typecheck sources and tests
 npm test       # Run unit tests (node --test)
 npm run build  # Compile src/ into dist/ (plus data/, schemas and translations)
 npm run ci     # check + test + build
+npm run test:systemd     # start/stop/cancel/signal paths against throwaway units on your user systemd
+tools/headless-test.sh   # the built extension in a private headless GNOME Shell (never clicks the toggle)
 ```
 
 `./scripts/install.sh` and `./scripts/pack.sh` work on the built `dist/` directory, so run `npm run build` first.

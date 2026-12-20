@@ -54,7 +54,7 @@ export default class SshQuickTogglePreferences extends ExtensionPreferences {
             settings,
             'poll-interval',
             _('Refresh interval (seconds)'),
-            _('How often to check network addresses and active sessions while SSH is on'),
+            _('How often to check network addresses and active sessions while the SSH menu is open'),
             2,
             60,
         ));

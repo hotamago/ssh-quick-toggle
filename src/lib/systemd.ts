@@ -102,9 +102,18 @@ function isSystemdUnavailableError(err: unknown): boolean {
  * Controls OpenSSH systemd units and active login1 SSH sessions over D-Bus
  * using Polkit interactive authorization (zero pkexec or external root scripts).
  */
+/** Test seams: the user bus and throwaway units stand in for the system bus and OpenSSH. */
+export interface SystemdSshControllerOptions {
+    bus?: Gio.DBusConnection;
+    unitCandidates?: readonly string[];
+    avahiUnit?: string;
+}
+
 export class SystemdSshController {
     private readonly _bus: Gio.DBusConnection;
     private readonly _onChange: () => void;
+    private readonly _unitCandidates: readonly string[];
+    private readonly _avahiUnit: string;
     private _destroyed = false;
     private _subscribed = false;
     private _signalIds: number[] = [];
@@ -118,9 +127,11 @@ export class SystemdSshController {
     private _discovering: Promise<void> | null = null;
     private _systemdAvailable = true;
 
-    constructor(onChange: () => void) {
-        this._bus = Gio.DBus.system;
+    constructor(onChange: () => void, options: SystemdSshControllerOptions = {}) {
+        this._bus = options.bus ?? Gio.DBus.system;
         this._onChange = onChange;
+        this._unitCandidates = options.unitCandidates ?? SSH_UNIT_CANDIDATES;
+        this._avahiUnit = options.avahiUnit ?? AVAHI_UNIT;
     }
 
     async init(cancellable: Gio.Cancellable | null = null): Promise<void> {
@@ -181,7 +192,7 @@ export class SystemdSshController {
         this._avahiPath = null;
 
         let unavailable = false;
-        for (const candidate of SSH_UNIT_CANDIDATES) {
+        for (const candidate of this._unitCandidates) {
             try {
                 const reply = await dbusCall(
                     this._bus,
@@ -221,7 +232,7 @@ export class SystemdSshController {
                     SYSTEMD_PATH,
                     SYSTEMD_MANAGER_IFACE,
                     'LoadUnit',
-                    new GLib.Variant('(s)', [AVAHI_UNIT]),
+                    new GLib.Variant('(s)', [this._avahiUnit]),
                     new GLib.VariantType('(o)'),
                     Gio.DBusCallFlags.NONE,
                     REFRESH_TIMEOUT_MS,
@@ -538,18 +549,10 @@ export class SystemdSshController {
                     if (pollBusy)
                         return GLib.SOURCE_CONTINUE;
                     pollBusy = true;
-                    this._getProp(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, 'ActiveState', cancellable, QUERY_TIMEOUT_MS)
-                        .then(activeState => {
-                            if (finished)
-                                return;
-                            if (desiredActive) {
-                                if (activeState === 'failed' || activeState === 'inactive')
-                                    finishWithResult(String(activeState));
-                                else if (isUnitActiveState(activeState) && activeState !== 'activating')
-                                    finishWithResult('done');
-                            } else if (!isUnitActiveState(activeState) && activeState !== 'deactivating') {
-                                finishWithResult('done');
-                            }
+                    this._pollJobUnit(unitPath, desiredActive, cancellable)
+                        .then(result => {
+                            if (!finished && result !== null)
+                                finishWithResult(result);
                         })
                         .catch(() => {})
                         .finally(() => {
@@ -564,6 +567,22 @@ export class SystemdSshController {
                 reject(err);
             });
         });
+    }
+
+    // One look at the unit while its job runs: the job's outcome when the unit alone tells it, else null.
+    private async _pollJobUnit(unitPath: string, desiredActive: boolean, cancellable: Gio.Cancellable | null): Promise<string | null> {
+        const activeState = await this._getProp(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, 'ActiveState', cancellable, QUERY_TIMEOUT_MS);
+        if (!desiredActive)
+            return !isUnitActiveState(activeState) && activeState !== 'deactivating' ? 'done' : null;
+        if (isUnitActiveState(activeState) && activeState !== 'activating')
+            return 'done';
+        if (activeState !== 'failed' && activeState !== 'inactive')
+            return null;
+        // A start job can wait behind its dependencies while the unit is still inactive: the start failed only
+        // when no job is pending on the unit any more.
+        const job = await this._getProp(SYSTEMD_BUS, unitPath, SYSTEMD_UNIT_IFACE, 'Job', cancellable, QUERY_TIMEOUT_MS);
+        const jobId = Array.isArray(job) ? Number(job[0]) : 0;
+        return jobId === 0 ? String(activeState) : null;
     }
 
     async start(cancellable: Gio.Cancellable | null = null): Promise<void> {

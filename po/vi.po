@@ -177,8 +177,8 @@ msgid "Refresh interval (seconds)"
 msgstr "Chu kỳ cập nhật (giây)"
 
 #: src/prefs.ts
-msgid "How often to check network addresses and active sessions while SSH is on"
-msgstr "Tần suất kiểm tra IP và các phiên đang kết nối khi SSH đang bật"
+msgid "How often to check network addresses and active sessions while the SSH menu is open"
+msgstr "Tần suất kiểm tra IP và các phiên đang kết nối khi menu SSH đang mở"
 
 #: src/prefs.ts
 msgid "Connection Details"

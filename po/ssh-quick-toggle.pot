@@ -179,7 +179,7 @@ msgid "Refresh interval (seconds)"
 msgstr ""
 
 #: src/prefs.ts
-msgid "How often to check network addresses and active sessions while SSH is on"
+msgid "How often to check network addresses and active sessions while the SSH menu is open"
 msgstr ""
 
 #: src/prefs.ts

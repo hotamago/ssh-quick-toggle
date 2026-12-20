@@ -35,7 +35,7 @@
       <range min="2" max="60"/>
       <default>5</default>
       <summary>Status refresh interval (seconds)</summary>
-      <description>How often to refresh addresses and active SSH sessions while the server is running.</description>
+      <description>How often to refresh addresses and active SSH sessions while the SSH menu is open. Nothing polls while it is closed.</description>
     </key>
     <key name="port-override" type="i">
       <range min="0" max="65535"/>
