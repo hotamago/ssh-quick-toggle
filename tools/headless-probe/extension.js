@@ -2,6 +2,7 @@
 // ever clicking the toggle: the system bus is the real one, so a click would start or stop the machine's sshd.
 // Results go to $PROBE_OUT/probe.txt, one "ok|FAIL name detail" line per check.
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -17,6 +18,9 @@ function texts(actor, out = []) {
         texts(child, out);
     return out;
 }
+
+// The only sign of a destroyed actor that GJS gives without logging a warning.
+const isDisposed = object => /^\[object \((DISPOSED|FINALIZED)\)/.test(GObject.Object.prototype.toString.call(object));
 
 export default class Probe extends Extension {
     enable() {
@@ -63,8 +67,19 @@ export default class Probe extends Extension {
                 }
                 const again = Main.extensionManager.lookup(UUID);
                 check('survives disable/enable x3', again?.state === 1, `state=${again?.state} error=${again?.error ?? ''}`);
+                // Disable with the menu open, as a screen lock can, and look for menus left in the Quick Settings overlay.
+                const overlayMenus = () => Main.panel.statusArea.quickSettings.menu._overlay.get_children().length;
+                const lastToggle = again.stateObj._indicator._toggle;
+                const lastMenu = lastToggle.menu.actor;
+                Main.panel.statusArea.quickSettings.menu.open(false);
+                await wait(300);
+                lastToggle.menu.open(false);
+                await wait(1500);
+                const before = overlayMenus();
                 Main.extensionManager.disableExtension(UUID);
                 await wait(500);
+                check('disable destroys the toggle menu', overlayMenus() === before - 1, `overlay ${before} > ${overlayMenus()}`);
+                check('the menu actor is gone', isDisposed(lastMenu));
                 const leftovers = Main.panel.statusArea.quickSettings._indicators.get_children()
                     .filter(c => c.constructor?.name?.includes('Ssh'));
                 check('disable removes the indicator', leftovers.length === 0, `left=${leftovers.length}`);

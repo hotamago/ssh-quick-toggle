@@ -40,7 +40,7 @@ env -i HOME="$HOME" USER="$USER" PATH=/usr/bin:/bin LANG=C.UTF-8 \
   GSETTINGS_BACKEND=dconf PROBE_OUT="$OUT" dbus-run-session -- "$work/inner.sh" >/dev/null 2>&1 || true
 [ -f "$OUT/probe.txt" ] || { echo "probe wrote nothing; see $OUT/shell.log" >&2; exit 1; }
 cat "$OUT/probe.txt"
-errors=$(grep -E 'JS ERROR|ssh-quick-toggle.*(error|Error)|SshIndicator' "$OUT/shell.log" | grep -v 'will not be loaded' || true)
+errors=$(grep -E 'JS ERROR|already disposed|ssh-quick-toggle.*(error|Error)|SshIndicator' "$OUT/shell.log" | grep -v 'will not be loaded' || true)
 [ -n "$errors" ] && { echo "--- shell log errors:"; echo "$errors" | head -20; }
 if grep -q '^FAIL' "$OUT/probe.txt" || [ -n "$errors" ]; then exit 1; fi
 echo "ALL CHECKS PASSED"

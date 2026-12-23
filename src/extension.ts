@@ -121,6 +121,14 @@ class SshToggle extends QuickMenuToggle {
                 console.warn(`[ssh-quick-toggle] toggle: ${errorMessage(e)}`);
             });
         });
+        // Quick Settings moves the menu into its own overlay and never destroys it. Left there, it leaks the whole
+        // extension on every screen lock.
+        this.connect('destroy', () => {
+            // GNOME Shell before 50.5 also holds on to a section and its parent menu through these signals.
+            this.section.disconnectObject(this.menu);
+            this.menu.disconnectObject(this.section);
+            this.menu.destroy();
+        });
     }
 }
 
@@ -274,6 +282,10 @@ class SshIndicator extends SystemIndicator {
         this._settingsSignalIds = [];
         this._cache.destroy();
         this._systemd.destroy();
+        // Close without an animation while every item still exists: the handlers of the closing menu use them.
+        this._toggle.menu.close(PopupAnimation.NONE);
+        for (const item of this.quickSettingsItems)
+            item.destroy();
     }
 
     // The poll only runs while the menu is open: a closed menu has no data that needs it.
@@ -556,6 +568,8 @@ class SshIndicator extends SystemIndicator {
                 this._expanded.delete(key);
         });
         section.addMenuItem(expander);
+        // The same GNOME Shell bug as for the section: a submenu is never released.
+        expander.connect('destroy', () => expander.menu.disconnectObject(section));
         this._allItems.push(expander);
         this._expanders.set(key, expander);
     }
@@ -570,8 +584,7 @@ export default class SshQuickToggleExtension extends Extension {
     }
 
     override disable(): void {
-        this._indicator!.quickSettingsItems.forEach(item => item.destroy());
-        this._indicator!.destroy();
+        this._indicator?.destroy();
         this._indicator = null;
     }
 }
